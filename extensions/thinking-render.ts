@@ -17,7 +17,7 @@ import {
 } from "./chrome.js";
 import { getState } from "./state.js";
 import { registerFoldHandler, thinkingFoldId } from "./click-fold.js";
-import { withFoldMarker } from "./fold-body.js";
+import { isInlineFoldHovered, withFoldMarker } from "./fold-body.js";
 import {
   renderThinkingChromeLine,
   thinkingIsExpanded,
@@ -84,7 +84,7 @@ export class ThinkingScrollComponent {
     const pad = RESPONSE_LEFT_PAD;
     const innerWidth = Math.max(1, width - pad);
     const clickActive = state.tuiMode === "fullscreen" && state.clickFoldReady;
-    const ownHovered = clickActive && state.hoveredFoldId === this.foldId;
+    const ownHovered = isInlineFoldHovered(this.foldId);
     const themeSample = safeFg(this.theme, "muted", "m");
 
     if (

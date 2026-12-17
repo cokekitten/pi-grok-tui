@@ -10,10 +10,10 @@ import {
 import {
   getPreviousSibling,
   getWorkRollupHooks,
+  markNodeMutated,
   shouldGapAfter,
 } from "./parent-stamp.js";
 import { RESPONSE_LEFT_PAD, safeFg } from "./chrome.js";
-import { bumpChatLayoutVersion } from "./state.js";
 import { ThinkingScrollComponent, type ThinkingThemeLike } from "./thinking-render.js";
 import { markdownTransformFor, type MarkdownTransformSource } from "./markdown-transform.ts";
 import { TranscriptMarkdown } from "./transcript-markdown.js";
@@ -51,8 +51,10 @@ interface AssistantMessageComponentProto extends MarkdownTransformSource {
     clear(): void;
     addChild(component: unknown): void;
     children?: unknown[];
+    childLines?: unknown;
     mouseLayout?: unknown;
   };
+  childLines?: unknown;
   mouseLayout?: unknown;
   lastMessage?: AssistantMessage;
   isStreaming?: boolean;
@@ -169,6 +171,8 @@ export async function installThinkingPatch(): Promise<() => void> {
     kidOutputs: Array<readonly string[] | number>;
     innerMouseLayout: unknown;
     outerMouseLayout: unknown;
+    innerChildLines: unknown;
+    outerChildLines: unknown;
     lines: string[];
   }>();
 
@@ -179,7 +183,7 @@ export async function installThinkingPatch(): Promise<() => void> {
   ) {
     this[AMC_PATCHED_GEN] = generation;
     amcRenderCache.delete(this);
-    bumpChatLayoutVersion();
+    markNodeMutated(this);
     this.lastMessage = message;
     this.isStreaming = isStreaming;
 
@@ -357,10 +361,21 @@ export async function installThinkingPatch(): Promise<() => void> {
       if (Array.isArray(kids)) {
         if (kids.length === 0) {
           this.contentContainer.mouseLayout = { width, children: [] };
+          if ("childLines" in this.contentContainer) {
+            this.contentContainer.childLines = { width, children: [], parts: [], lines: EMPTY_LINES };
+          }
           this.mouseLayout = {
             width,
             children: [{ component: this.contentContainer, height: 0 }],
           };
+          if ("childLines" in this) {
+            this.childLines = {
+              width,
+              children: [this.contentContainer],
+              parts: [EMPTY_LINES],
+              lines: EMPTY_LINES,
+            };
+          }
           return EMPTY_LINES as string[];
         }
         const hit = amcRenderCache.get(this);
@@ -392,6 +407,12 @@ export async function installThinkingPatch(): Promise<() => void> {
           if (matched) {
             this.contentContainer.mouseLayout = hit.innerMouseLayout;
             this.mouseLayout = hit.outerMouseLayout;
+            if ("childLines" in this.contentContainer) {
+              this.contentContainer.childLines = hit.innerChildLines;
+            }
+            if ("childLines" in this) {
+              this.childLines = hit.outerChildLines;
+            }
             return hit.lines;
           }
         }
@@ -414,6 +435,8 @@ export async function installThinkingPatch(): Promise<() => void> {
           kidOutputs: nextOutputs,
           innerMouseLayout: this.contentContainer.mouseLayout,
           outerMouseLayout: this.mouseLayout,
+          innerChildLines: this.contentContainer.childLines,
+          outerChildLines: this.childLines,
           lines,
         });
         return lines;

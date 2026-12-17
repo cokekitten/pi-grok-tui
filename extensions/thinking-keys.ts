@@ -33,6 +33,8 @@ export function thinkingExpandShortcutIds(): string[] {
 /** True if raw terminal input should toggle thinking expand. */
 export function isThinkingExpandInput(data: string): boolean {
   if (!data) return false;
+  // Fast reject high-frequency mouse / wheel escape sequences before matchesKey.
+  if (data.startsWith("\x1b[<") || data.startsWith("\x1b[M")) return false;
   // macOS Option+T as composed character (Terminal.app / iTerm default Option)
   if (data === MAC_OPTION_T) return true;
   // UTF-8 bytes if somehow delivered without decoding (unlikely but cheap)

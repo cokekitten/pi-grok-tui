@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.12] - 2026-12-17
+
+### Fixed
+
+- Eliminate long-session scroll, hover, and streaming stalls across multi-thousand-turn transcripts:
+  - Track mutations per container in `parent-stamp.ts` instead of bumping global `chatLayoutVersion` from every unrelated `Container` (status spinners, widgets, overlays), and cache `lastCloserIndex` so `isNodeInUnclosedChatTurn` is `O(1)`.
+  - Make `work-rollup.ts` scans incremental from the dirty suffix, short-circuit `hasOpenRollupHeaderAbove` in `O(1)` for tail appends / sessions without expand overrides (16k-entry build 48.2s → 0.65s), add an `O(1)` clean-frame / `O(dirty)` tail-streaming fast path to `chatContainer.render`, and binary-search `slotLineOffsets` in `chatContainer.handleMouse` (`O(log S)`).
+  - Paint fullscreen fold hover in a viewport-only post-pass on `TuiAltScreen.applySearchHighlights` and schedule hover/wheel hover-clear via `requestViewRender()` so mouse motion and wheel scrolling reuse Pi's cached transcript with zero `chatContainer.render` calls.
+  - Index `prompt-jump` user rows per transcript array (`O(log U)` lookup), populate/restore Pi 1.6+ `childLines` on managed custom/assistant/tool/user components, and cache finished `extractCodemodeCalls` arrays.
+
 ## [0.3.11] - 2026-11-21
 
 ### Fixed

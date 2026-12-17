@@ -10,6 +10,7 @@ import {
   paintCompactionChrome,
   type CompactionChromeTarget,
 } from "./compaction-chrome.js";
+import { markNodeMutated } from "./parent-stamp.js";
 
 interface CompactionProto extends CompactionChromeTarget {
   updateDisplay(): void;
@@ -38,6 +39,7 @@ export async function installCompactionStylePatch(): Promise<() => void> {
   const original = proto.updateDisplay;
 
   proto.updateDisplay = function (this: CompactionProto) {
+    markNodeMutated(this);
     try {
       paintCompactionChrome(this, theme);
     } catch {

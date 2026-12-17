@@ -18,8 +18,14 @@ import {
   isGrokFoldScheme,
   parseFoldId,
 } from "./click-fold-core.ts";
-import { installFoldBodyTextPatch, parseFoldMarker, withFoldMarker } from "./fold-body.ts";
-import { getState } from "./state.ts";
+import {
+  foldMarker,
+  installFoldBodyTextPatch,
+  paintViewportHoverLine,
+  parseFoldMarker,
+  withFoldMarker,
+} from "./fold-body.ts";
+import { bumpFoldHandlersEpoch, getState } from "./state.ts";
 
 const HANDLERS_KEY = Symbol.for("pi-grok-tui.foldRegistry");
 
@@ -48,6 +54,7 @@ function foldRegistry(): FoldRegistry {
 
 export function resetFoldHandlers(): void {
   foldRegistry().handlers.clear();
+  bumpFoldHandlersEpoch();
 }
 
 export function registerFoldHandler(id: string, handler: () => void): void {
@@ -97,7 +104,88 @@ export function groupFoldId(header: object): string {
 type OpenUrlHost = {
   openUrl?: (url: string) => void;
   requestRender?: (force?: boolean) => void;
+  requestViewRender?: () => void;
+  hasOverlay?: () => boolean;
 };
+
+type RectLike = { x: number; y: number; width: number; height: number };
+type LayoutBoxLike = {
+  rect?: RectLike;
+  clip?: RectLike;
+  children?: LayoutBoxLike[];
+  scrollView?: unknown;
+};
+
+function findScrollBox(
+  node: LayoutBoxLike | undefined,
+  scrollView: unknown,
+): LayoutBoxLike | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  if (node.scrollView === scrollView) return node;
+  for (const child of node.children ?? []) {
+    const hit = findScrollBox(child, scrollView);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** Paint HOVER_BG on visible viewport rows matching hoveredFoldId (O(viewport)). */
+function applyViewportFoldHover(
+  host: OpenUrlHost,
+  screen: string[],
+  layout: unknown,
+): string[] {
+  const state = getState();
+  const hoveredId = state.hoveredFoldId;
+  if (
+    !hoveredId ||
+    hoveredId === "prompt-jump" ||
+    state.tuiMode !== "fullscreen" ||
+    !state.clickFoldReady ||
+    host.hasOverlay?.()
+  ) {
+    return screen;
+  }
+  const frame = layout as { primaryScrollView?: unknown; root?: LayoutBoxLike } | undefined;
+  const scrollView = frame?.primaryScrollView as { isScrollbarVisible?: boolean } | undefined;
+  const box = scrollView && frame?.root ? findScrollBox(frame.root, scrollView) : undefined;
+  const rect = box?.rect;
+  const clip = box?.clip ?? rect;
+  const minRow = rect && clip ? Math.max(0, rect.y, clip.y) : 0;
+  const maxRow =
+    rect && clip
+      ? Math.min(screen.length, rect.y + rect.height, clip.y + clip.height)
+      : screen.length;
+  if (maxRow <= minRow) return screen;
+  if (rect && rect.x !== 0) return screen;
+
+  const hasScrollbar = Boolean(scrollView?.isScrollbarVisible);
+  const totalWidth = rect ? rect.width : 0;
+  const contentWidth =
+    rect && clip
+      ? Math.min(rect.width - (hasScrollbar ? 1 : 0), clip.width)
+      : 0;
+
+  const marker = foldMarker(hoveredId);
+  let result: string[] | undefined;
+  for (let row = minRow; row < maxRow; row++) {
+    const line = screen[row];
+    if (typeof line !== "string") continue;
+    if (line.includes("\x1b_G") || line.includes("\x1b]1337;")) continue;
+    const markerIdx = line.indexOf(marker);
+    if (markerIdx < 0) continue;
+    if (!result) result = screen.slice();
+    result[row] = paintViewportHoverLine(
+      line,
+      markerIdx,
+      marker.length,
+      contentWidth,
+      totalWidth,
+      hasScrollbar,
+    );
+  }
+  return result ?? screen;
+}
 
 /** Motion / leave: set hoveredFoldId from the marked row at y. Returns true if it changed. */
 export function handleFoldHover(
@@ -216,6 +304,7 @@ export function renderClickableChrome(
 function wrapDoRender(
   Ctor: { prototype: { doRender?: () => void } },
   mode: "fullscreen" | "regular",
+  enableViewportHover = false,
 ): (() => void) | undefined {
   const original = Ctor.prototype.doRender;
   if (typeof original !== "function") return undefined;
@@ -223,7 +312,16 @@ function wrapDoRender(
     const state = getState();
     state.tuiMode = mode;
     if (mode === "regular") state.hoveredFoldId = undefined;
-    return original.call(this);
+    if (!enableViewportHover) {
+      return original.call(this);
+    }
+    const prevViewportHover = state.viewportHoverActive;
+    state.viewportHoverActive = true;
+    try {
+      return original.call(this);
+    } finally {
+      state.viewportHoverActive = prevViewportHover;
+    }
   };
   return () => {
     Ctor.prototype.doRender = original;
@@ -237,12 +335,15 @@ export function installClickFoldPatch(): () => void {
   const altProto = TuiAltScreen.prototype as unknown as {
     handleSelectionMouseEvent?: (event: unknown) => unknown;
     handleViewportInput?: (data: string) => unknown;
+    applySearchHighlights?: (screen: string[], layout: unknown) => string[];
     doRender?: () => void;
   };
   const originalMouse = altProto.handleSelectionMouseEvent;
   const originalViewport = altProto.handleViewportInput;
-  const restoreAltRender = wrapDoRender(TuiAltScreen, "fullscreen");
-  const restoreMainRender = wrapDoRender(TuiMainScreen, "regular");
+  const originalApplySearch = altProto.applySearchHighlights;
+  const useViewportHover = typeof originalApplySearch === "function";
+  const restoreAltRender = wrapDoRender(TuiAltScreen, "fullscreen", useViewportHover);
+  const restoreMainRender = wrapDoRender(TuiMainScreen, "regular", false);
 
   if (
     typeof originalMouse !== "function" ||
@@ -256,10 +357,34 @@ export function installClickFoldPatch(): () => void {
     };
   }
 
+  if (useViewportHover) {
+    altProto.applySearchHighlights = function (
+      this: OpenUrlHost,
+      screen: string[],
+      layout: unknown,
+    ): string[] {
+      const out = originalApplySearch.call(this, screen, layout) ?? screen;
+      return applyViewportFoldHover(this, out, layout);
+    };
+  }
+
+  const requestHoverPaint = (host: OpenUrlHost): void => {
+    try {
+      if (useViewportHover && typeof host.requestViewRender === "function") {
+        host.requestViewRender();
+      } else {
+        host.requestRender?.();
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
   const isWheelInput = (data: string): boolean => {
-    const sgr = /^\x1b\[<(\d+);\d+;\d+[Mm]$/.exec(data);
-    if (sgr) return (Number.parseInt(sgr[1]!, 10) & 64) !== 0;
-    if (data.length === 6 && data.startsWith("\x1b[M")) {
+    if (data.length >= 9 && data.startsWith("\x1b[<")) {
+      const sgr = /^\x1b\[<(\d+);\d+;\d+[Mm]$/.exec(data);
+      if (sgr) return (Number.parseInt(sgr[1]!, 10) & 64) !== 0;
+    } else if (data.length === 6 && data.startsWith("\x1b[M")) {
       return ((data.charCodeAt(3) - 32) & 64) !== 0;
     }
     return false;
@@ -271,11 +396,7 @@ export function installClickFoldPatch(): () => void {
         (data === "\x1b[O" || isWheelInput(data)) &&
         handleFoldHover(undefined, undefined)
       ) {
-        try {
-          this.requestRender?.();
-        } catch {
-          /* ignore */
-        }
+        requestHoverPaint(this);
       }
       return originalViewport.call(this, data);
     };
@@ -293,11 +414,7 @@ export function installClickFoldPatch(): () => void {
     const dragging = !!(this as { selectionPressActive?: boolean }).selectionPressActive;
     if (!dragging && ev && typeof ev.y === "number" && (ev.release || motion)) {
       if (handleFoldHover(rows, ev.y, ev.x)) {
-        try {
-          this.requestRender?.();
-        } catch {
-          /* ignore */
-        }
+        requestHoverPaint(this);
       }
     }
     // On unmoved press, pi reads getOsc8LinkAtColumn from previousScreen to
@@ -328,9 +445,13 @@ export function installClickFoldPatch(): () => void {
     if (typeof originalViewport === "function") {
       altProto.handleViewportInput = originalViewport;
     }
+    if (useViewportHover) {
+      altProto.applySearchHighlights = originalApplySearch;
+    }
     restoreAltRender();
     restoreMainRender();
     state.clickFoldReady = false;
     state.hoveredFoldId = undefined;
+    state.viewportHoverActive = false;
   };
 }

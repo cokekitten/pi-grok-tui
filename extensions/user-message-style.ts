@@ -19,6 +19,7 @@ import {
   PI_CODING_AGENT,
   INTERNAL_MODULES,
 } from "./internal-import.ts";
+import { markNodeMutated } from "./parent-stamp.ts";
 import { createArrowMarkdownBody } from "./user-message-body.ts";
 import { markdownTransformFor, type MarkdownTransformSource } from "./markdown-transform.ts";
 
@@ -33,6 +34,7 @@ interface UserMessageProto extends MarkdownTransformSource {
   markdownTheme: unknown;
   outputPad: number;
   children?: unknown[];
+  childLines?: unknown;
   mouseLayout?: unknown;
   clear(): void;
   addChild(c: unknown): void;
@@ -91,6 +93,7 @@ export function createUserMessagePrototypePatch(
       bodyChild?: unknown;
       bodyLines?: readonly string[];
       mouseLayout?: unknown;
+      childLines?: unknown;
       raw: readonly string[];
       marked: string[];
     }
@@ -133,6 +136,9 @@ export function createUserMessagePrototypePatch(
         if (cached.mouseLayout !== undefined) {
           this.mouseLayout = cached.mouseLayout;
         }
+        if ("childLines" in this && cached.childLines !== undefined) {
+          this.childLines = cached.childLines;
+        }
         return cached.marked;
       }
     }
@@ -147,6 +153,7 @@ export function createUserMessagePrototypePatch(
       cached.bodyChild = singleBody;
       cached.bodyLines = bodyLines;
       cached.mouseLayout = this.mouseLayout;
+      cached.childLines = this.childLines;
       return cached.marked;
     }
     const marked = markRows(raw);
@@ -155,6 +162,7 @@ export function createUserMessagePrototypePatch(
       bodyChild: singleBody,
       bodyLines,
       mouseLayout: this.mouseLayout,
+      childLines: this.childLines,
       raw,
       marked,
     });
@@ -163,6 +171,7 @@ export function createUserMessagePrototypePatch(
 
   prototype.rebuild = function (this: UserMessageProto) {
     rowCache.delete(this);
+    markNodeMutated(this);
     markStyledGeneration(this, generation);
     try {
       this.clear();

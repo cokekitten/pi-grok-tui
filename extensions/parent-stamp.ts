@@ -4,16 +4,18 @@
  * chat siblings for Grok spacing, including after /reload where chatContainer
  * may be populated before session_start re-installs patches.
  */
-import { Container } from "@earendil-works/pi-tui";
+import { Container, Spacer } from "@earendil-works/pi-tui";
 import { effectiveToolMode } from "./tool-click.js";
-import { bumpChatLayoutVersion, getState, getToolViewMode } from "./state.js";
+import { getChatLayoutVersion, getState, getToolViewMode } from "./state.js";
 
 const PARENT_KEY = "__piThinkingScrollParent";
 const CHILD_INDEX_KEY = Symbol.for("pi-grok-tui.childIndex");
 const CONTAINER_META_KEY = Symbol.for("pi-grok-tui.containerMeta");
+const CONTAINER_TRACK_KEY = Symbol.for("pi-grok-tui.containerTrack");
 const STAMP_GEN_KEY = Symbol.for("pi-grok-tui.stampGen");
 export const CUSTOM_CHROME_MARK = "__piCustomChrome";
 const ROLLUP_HOOKS_KEY = Symbol.for("pi-grok-tui.rollupHooks");
+const MAX_RECENT_MUTATIONS = 32;
 
 interface ContainerStampMeta {
   stampGen: number;
@@ -21,6 +23,132 @@ interface ContainerStampMeta {
   first: unknown;
   last: unknown;
   hasChatTurn: boolean;
+}
+
+export interface ContainerMutationEntry {
+  version: number;
+  index: number;
+  child?: object;
+  structural: boolean;
+}
+
+interface ContainerTrack {
+  version: number;
+  invalidateVersion: number;
+  fullDirtyVersion: number;
+  recent: ContainerMutationEntry[];
+  lastCloserVer: number;
+  lastCloserGlobalVer: number;
+  lastCloserLen: number;
+  lastCloserLastChild: unknown;
+  lastCloserIndex: number;
+}
+
+export type ContainerChanges =
+  | { kind: "none" }
+  | { kind: "full" }
+  | {
+      kind: "partial";
+      minIndex: number;
+      hasStructural: boolean;
+      mutatedChildren: Set<object>;
+    };
+
+function getContainerTrack(container: object): ContainerTrack {
+  const holder = container as Record<symbol, unknown>;
+  let track = holder[CONTAINER_TRACK_KEY] as ContainerTrack | undefined;
+  if (!track) {
+    track = {
+      version: 0,
+      invalidateVersion: 0,
+      fullDirtyVersion: 0,
+      recent: [],
+      lastCloserVer: -1,
+      lastCloserGlobalVer: -1,
+      lastCloserLen: -1,
+      lastCloserLastChild: undefined,
+      lastCloserIndex: -1,
+    };
+    holder[CONTAINER_TRACK_KEY] = track;
+  }
+  return track;
+}
+
+export function getContainerVersion(container: object | null | undefined): number {
+  if (!container || typeof container !== "object") return 0;
+  const track = (container as Record<symbol, unknown>)[CONTAINER_TRACK_KEY] as
+    | ContainerTrack
+    | undefined;
+  return track ? track.version : 0;
+}
+
+export function getContainerInvalidateVersion(container: object | null | undefined): number {
+  if (!container || typeof container !== "object") return 0;
+  const track = (container as Record<symbol, unknown>)[CONTAINER_TRACK_KEY] as
+    | ContainerTrack
+    | undefined;
+  return track ? track.invalidateVersion : 0;
+}
+
+export function recordContainerMutation(
+  container: object | null | undefined,
+  index: number,
+  child: object | undefined,
+  structural: boolean,
+): void {
+  if (!container || typeof container !== "object") return;
+  const track = getContainerTrack(container);
+  track.version += 1;
+  if (structural && index <= 0) {
+    track.fullDirtyVersion = track.version;
+    track.recent.length = 0;
+    return;
+  }
+  const safeIdx = index >= 0 ? index : 0;
+  track.recent.push({ version: track.version, index: safeIdx, child, structural });
+  if (track.recent.length > MAX_RECENT_MUTATIONS) {
+    track.recent.shift();
+  }
+}
+
+export function markNodeMutated(node: unknown): void {
+  if (!node || typeof node !== "object") return;
+  const parent = getParent(node);
+  if (!parent) return;
+  const idx = getChildIndex(node);
+  recordContainerMutation(parent, idx >= 0 ? idx : 0, node, idx < 0);
+}
+
+export function getContainerChangesSince(
+  container: object,
+  sinceVersion: number,
+): ContainerChanges {
+  const track = (container as Record<symbol, unknown>)[CONTAINER_TRACK_KEY] as
+    | ContainerTrack
+    | undefined;
+  if (!track) {
+    return sinceVersion === 0 ? { kind: "none" } : { kind: "full" };
+  }
+  if (track.version === sinceVersion) return { kind: "none" };
+  if (
+    sinceVersion < track.fullDirtyVersion ||
+    track.recent.length === 0 ||
+    sinceVersion < track.recent[0]!.version - 1
+  ) {
+    return { kind: "full" };
+  }
+  let minIndex = Number.POSITIVE_INFINITY;
+  let hasStructural = false;
+  const mutatedChildren = new Set<object>();
+  for (let i = 0; i < track.recent.length; i++) {
+    const entry = track.recent[i]!;
+    if (entry.version <= sinceVersion) continue;
+    if (entry.index < minIndex) minIndex = entry.index;
+    if (entry.structural) hasStructural = true;
+    else if (entry.child) mutatedChildren.add(entry.child);
+  }
+  if (minIndex === Number.POSITIVE_INFINITY) return { kind: "none" };
+  return { kind: "partial", minIndex, hasStructural, mutatedChildren };
 }
 
 function currentStampGen(): number {
@@ -221,20 +349,44 @@ export function isChatTurnCloserNode(c: unknown): boolean {
  * turns) and no turn-closing component (assistant prose, next user prompt, etc.)
  * has appeared after `node` yet — i.e., the agent turn is still executing.
  */
+function getLastCloserIndex(parent: { children?: unknown[] }): number {
+  const siblings = parent.children;
+  if (!Array.isArray(siblings) || siblings.length === 0) return -1;
+  const len = siblings.length;
+  const last = siblings[len - 1];
+  const track = getContainerTrack(parent);
+  const gVer = getChatLayoutVersion();
+  if (
+    track.lastCloserVer === track.version &&
+    track.lastCloserGlobalVer === gVer &&
+    track.lastCloserLen === len &&
+    track.lastCloserLastChild === last
+  ) {
+    return track.lastCloserIndex;
+  }
+  let found = -1;
+  for (let k = len - 1; k >= 0; k--) {
+    if (isChatTurnCloserNode(siblings[k])) {
+      found = k;
+      break;
+    }
+  }
+  track.lastCloserVer = track.version;
+  track.lastCloserGlobalVer = gVer;
+  track.lastCloserLen = len;
+  track.lastCloserLastChild = last;
+  track.lastCloserIndex = found;
+  return found;
+}
+
 export function isNodeInUnclosedChatTurn(node: unknown): boolean {
   const parent = getParent(node);
   const siblings = parent?.children;
   if (!parent || !Array.isArray(siblings) || siblings.length < 2) return false;
-  if (isChatTurnCloserNode(siblings[siblings.length - 1])) {
-    return false;
-  }
   const idx = getChildIndex(node);
   if (idx < 0) return false;
-  for (let k = siblings.length - 1; k > idx; k--) {
-    if (isChatTurnCloserNode(siblings[k])) {
-      return false;
-    }
-  }
+  const lastCloser = getLastCloserIndex(parent);
+  if (lastCloser > idx) return false;
   return isChatContainer(parent);
 }
 
@@ -404,7 +556,7 @@ export function ensureContainerStamped(container: { children?: unknown[] }): voi
   } satisfies ContainerStampMeta;
 
   if (newlyStamped.length > 0) {
-    bumpChatLayoutVersion();
+    recordContainerMutation(container, 0, undefined, true);
     for (const child of newlyStamped) {
       relayoutChild(child);
       const next = getNextSibling(child);
@@ -435,11 +587,18 @@ export function installParentStamp(): () => void {
     removeChild?: (this: { children?: unknown[] }, child: unknown) => void;
     clear?: (this: { children?: unknown[] }) => void;
     render?: (this: { children?: unknown[] }, width: number) => string[];
+    invalidate?: (this: { children?: unknown[] }) => void;
+  };
+  const spacerProto = Spacer.prototype as unknown as {
+    setLines?: (this: object, lines: number) => void;
   };
   const originalAddChild = proto.addChild;
   const originalRemoveChild = proto.removeChild;
   const originalClear = proto.clear;
   const originalRender = proto.render;
+  const originalInvalidate = proto.invalidate;
+  const originalSetLines = spacerProto.setLines;
+  let invalidateDepth = 0;
 
   proto.addChild = function (this: { children?: unknown[] }, child: unknown) {
     if (child && typeof child === "object") {
@@ -447,9 +606,11 @@ export function installParentStamp(): () => void {
     }
     const ret = originalAddChild.call(this, child);
     const children = this.children;
+    let appendedIndex = 0;
     if (Array.isArray(children) && child && typeof child === "object") {
       const newLen = children.length;
-      (child as Record<symbol, unknown>)[CHILD_INDEX_KEY] = newLen - 1;
+      appendedIndex = newLen - 1;
+      (child as Record<symbol, unknown>)[CHILD_INDEX_KEY] = appendedIndex;
       const holder = this as unknown as Record<symbol, unknown>;
       const meta = holder[CONTAINER_META_KEY] as ContainerStampMeta | undefined;
       if (meta && meta.stampGen === gen && meta.len === newLen - 1) {
@@ -465,8 +626,10 @@ export function installParentStamp(): () => void {
       } else {
         holder[CONTAINER_META_KEY] = undefined;
       }
+      recordContainerMutation(this, appendedIndex, child, true);
+    } else {
+      recordContainerMutation(this, 0, undefined, true);
     }
-    bumpChatLayoutVersion();
     // Only top-level assistant/tool/custom — not every Spacer/Text under them.
     relayoutChild(child);
     return ret;
@@ -475,7 +638,7 @@ export function installParentStamp(): () => void {
   if (typeof originalRemoveChild === "function") {
     proto.removeChild = function (this: { children?: unknown[] }, child: unknown) {
       (this as unknown as Record<symbol, unknown>)[CONTAINER_META_KEY] = undefined;
-      bumpChatLayoutVersion();
+      recordContainerMutation(this, 0, undefined, true);
       return originalRemoveChild.call(this, child);
     };
   }
@@ -483,7 +646,7 @@ export function installParentStamp(): () => void {
   if (typeof originalClear === "function") {
     proto.clear = function (this: { children?: unknown[] }) {
       (this as unknown as Record<symbol, unknown>)[CONTAINER_META_KEY] = undefined;
-      bumpChatLayoutVersion();
+      recordContainerMutation(this, 0, undefined, true);
       return originalClear.call(this);
     };
   }
@@ -492,6 +655,31 @@ export function installParentStamp(): () => void {
     proto.render = function (this: { children?: unknown[] }, width: number) {
       ensureContainerStamped(this);
       return originalRender.call(this, width);
+    };
+  }
+
+  if (typeof originalInvalidate === "function") {
+    proto.invalidate = function (this: { children?: unknown[] }) {
+      const track = getContainerTrack(this);
+      track.invalidateVersion += 1;
+      recordContainerMutation(this, 0, undefined, true);
+      if (invalidateDepth === 0) {
+        markNodeMutated(this);
+      }
+      invalidateDepth += 1;
+      try {
+        return originalInvalidate.call(this);
+      } finally {
+        invalidateDepth -= 1;
+      }
+    };
+  }
+
+  if (typeof originalSetLines === "function") {
+    spacerProto.setLines = function (this: object, lines: number) {
+      const ret = originalSetLines.call(this, lines);
+      markNodeMutated(this);
+      return ret;
     };
   }
 
@@ -505,6 +693,12 @@ export function installParentStamp(): () => void {
     }
     if (typeof originalRender === "function") {
       proto.render = originalRender;
+    }
+    if (typeof originalInvalidate === "function") {
+      proto.invalidate = originalInvalidate;
+    }
+    if (typeof originalSetLines === "function") {
+      spacerProto.setLines = originalSetLines;
     }
   };
 }

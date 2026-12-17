@@ -19,6 +19,42 @@ export function markUserMessageRows(lines: readonly string[]): string[] {
 
 export type UserMessageTarget = { row: number; preview: string };
 
+type UserRowIndex = {
+  length: number;
+  rows: number[];
+  previews: Map<number, UserMessageTarget | null>;
+};
+
+const userRowIndexCache = new WeakMap<readonly string[], UserRowIndex>();
+
+function extractUserPreviewAt(
+  lines: readonly string[],
+  row: number,
+): UserMessageTarget | undefined {
+  for (let bodyRow = row; bodyRow < lines.length; bodyRow++) {
+    const raw = lines[bodyRow];
+    if (bodyRow > row && raw.includes(USER_START)) break;
+    const preview = stripTerminalSequences(raw).trim();
+    if (preview) return { row, preview };
+    if (raw.includes(USER_END)) break;
+  }
+  // An empty user message still belongs to this block; don't borrow another
+  // message's text or pretend the previous user was the nearest one.
+  return undefined;
+}
+
+function getUserRowIndex(lines: readonly string[]): UserRowIndex {
+  const cached = userRowIndexCache.get(lines);
+  if (cached && cached.length === lines.length) return cached;
+  const rows: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].includes(USER_START)) rows.push(i);
+  }
+  const index: UserRowIndex = { length: lines.length, rows, previews: new Map() };
+  userRowIndexCache.set(lines, index);
+  return index;
+}
+
 /**
  * Nearest user block strictly above the viewport. Jump to its top padding;
  * the new strip replaces that empty row, leaving the message text below it.
@@ -28,21 +64,36 @@ export function findUserMessageTarget(
   lines: readonly string[],
   scrollTop: number,
 ): UserMessageTarget | undefined {
-  if (!Number.isFinite(scrollTop) || scrollTop <= 0) return undefined;
-  for (let row = Math.min(lines.length - 1, Math.ceil(scrollTop) - 1); row >= 0; row--) {
-    if (!lines[row].includes(USER_START)) continue;
-    for (let bodyRow = row; bodyRow < lines.length; bodyRow++) {
-      const raw = lines[bodyRow];
-      if (bodyRow > row && raw.includes(USER_START)) break;
-      const preview = stripTerminalSequences(raw).trim();
-      if (preview) return { row, preview };
-      if (raw.includes(USER_END)) break;
+  if (!Number.isFinite(scrollTop) || scrollTop <= 0 || lines.length === 0) return undefined;
+  const maxRow = Math.min(lines.length - 1, Math.ceil(scrollTop) - 1);
+  if (maxRow < 0) return undefined;
+
+  // Small arrays (e.g. unit tests) stay direct; large transcripts reuse an O(log U) index.
+  if (lines.length < 64) {
+    for (let row = maxRow; row >= 0; row--) {
+      if (!lines[row].includes(USER_START)) continue;
+      return extractUserPreviewAt(lines, row);
     }
-    // An empty user message still belongs to this block; don't borrow another
-    // message's text or pretend the previous user was the nearest one.
     return undefined;
   }
-  return undefined;
+
+  const index = getUserRowIndex(lines);
+  const rows = index.rows;
+  if (rows.length === 0 || rows[0]! > maxRow) return undefined;
+  let lo = 0;
+  let hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (rows[mid]! <= maxRow) lo = mid;
+    else hi = mid - 1;
+  }
+  const row = rows[lo]!;
+  if (index.previews.has(row)) {
+    return index.previews.get(row) ?? undefined;
+  }
+  const target = extractUserPreviewAt(lines, row);
+  index.previews.set(row, target ?? null);
+  return target;
 }
 
 /** Terminal-column-aware preview; never leak ANSI/OSC from the source row. */

@@ -51,6 +51,7 @@ const plainTheme = {
 function getRealCodemodeDefinition() {
   let captured;
   createCodemodeExtension()({
+    on() {},
     getSettings: () => ({}),
     getAllTools: () => [],
     appendEntry() {},

@@ -20,6 +20,7 @@ import {
   renderClickableChrome,
 } from "./click-fold.js";
 import { extractCodemodeCalls, isCodemodeTool } from "./codemode-style.js";
+import { isInlineFoldHovered } from "./fold-body.js";
 import {
   INTERNAL_MODULES,
   PI_CODING_AGENT,
@@ -27,6 +28,10 @@ import {
 } from "./internal-import.js";
 import {
   ensureContainerStamped,
+  getChildIndex,
+  getContainerChangesSince,
+  getContainerInvalidateVersion,
+  getContainerVersion,
   getParent,
   isAssistantMessageComponent,
   isChatContainer,
@@ -40,8 +45,12 @@ import {
 import {
   clearViewOverride,
   getChatLayoutVersion,
+  getFoldHandlersEpoch,
   getState,
+  getTimingTimestampsSince,
+  getTimingVersion,
   getViewOverride,
+  hasAnyExpandOverride,
   isGroupExpanded,
   isWorkRollupExpanded,
   isWorkRollupInitialized,
@@ -408,28 +417,58 @@ export function classifyChatChild(c: unknown): ClassifiedChatChild {
     const msgStartMs = extractEpochMs(msgTs);
     const entryEndMs = extractEpochMs(amcTs);
 
+    const prevOut = hit?.tag === "amc" ? hit.out : undefined;
     let out: ClassifiedChatChild;
     if (hasProse) {
       const hasLeadingThinking =
         hasThinking && thinkingIdxs.every((idx) => idx < firstTextIdx);
-      out = {
-        kind: "prose",
-        child: c,
-        hasLeadingThinking,
-        timestamp: msgTs,
-        startMs: msgStartMs,
-        thinkingEndMs: liveThinkEndMs ?? entryEndMs ?? msgStartMs,
-      };
+      const thinkingEndMs = liveThinkEndMs ?? entryEndMs ?? msgStartMs;
+      if (
+        prevOut?.kind === "prose" &&
+        prevOut.child === c &&
+        prevOut.hasLeadingThinking === hasLeadingThinking &&
+        prevOut.timestamp === msgTs &&
+        prevOut.startMs === msgStartMs &&
+        prevOut.thinkingEndMs === thinkingEndMs
+      ) {
+        out = prevOut;
+      } else {
+        out = {
+          kind: "prose",
+          child: c,
+          hasLeadingThinking,
+          timestamp: msgTs,
+          startMs: msgStartMs,
+          thinkingEndMs,
+        };
+      }
     } else if (isStreaming) {
       out = ACTIVE_CLASSIFIED;
     } else if (hasStandaloneError) {
-      out = { kind: "closer", child: c };
+      out = prevOut?.kind === "closer" && prevOut.child === c
+        ? prevOut
+        : { kind: "closer", child: c };
     } else {
       const startMs = msgStartMs ?? entryEndMs;
       const endMs = entryEndMs ?? liveMsgEndMs ?? liveThinkEndMs ?? msgStartMs;
-      out = hasThinking
-        ? { kind: "thought", child: c, timestamp: msgTs, startMs, endMs }
-        : { kind: "transparent", child: c, startMs, endMs };
+      if (hasThinking) {
+        out =
+          prevOut?.kind === "thought" &&
+          prevOut.child === c &&
+          prevOut.timestamp === msgTs &&
+          prevOut.startMs === startMs &&
+          prevOut.endMs === endMs
+            ? prevOut
+            : { kind: "thought", child: c, timestamp: msgTs, startMs, endMs };
+      } else {
+        out =
+          prevOut?.kind === "transparent" &&
+          prevOut.child === c &&
+          prevOut.startMs === startMs &&
+          prevOut.endMs === endMs
+            ? prevOut
+            : { kind: "transparent", child: c, startMs, endMs };
+      }
     }
 
     childClassificationCache.set(c, {
@@ -642,21 +681,17 @@ function isRealWorkItem(item: ClassifiedChatChild): boolean {
   return item.kind === "thought" || item.kind === "tool" || item.kind === "custom";
 }
 
-function buildWorkRollupScan(
+function scanSegmentsRange(
   children: readonly unknown[],
   classified: readonly ClassifiedChatChild[],
-): WorkRollupScan {
-  const segments: WorkRollupSegment[] = [];
-  const byStartIndex = new Map<number, WorkRollupSegment>();
-  const byProseChild = new Map<object, WorkRollupSegment>();
-  const byCloserChild = new Map<object, WorkRollupSegment>();
-  const byFirstChild = new Map<object, WorkRollupSegment>();
-
+  startAt: number,
+  target: WorkRollupScan,
+): void {
   let segStart: number | null = null;
   let lastWorkIndex: number | null = null;
   let firstRealWorkIndex: number | null = null;
 
-  for (let i = 0; i < classified.length; i++) {
+  for (let i = startAt; i < classified.length; i++) {
     const item = classified[i]!;
 
     if (item.kind === "active" || item.kind === "boundary") {
@@ -720,13 +755,13 @@ function buildWorkRollupScan(
             visibleBlocks,
             items: slice,
           };
-          segments.push(seg);
-          byStartIndex.set(segStart, seg);
+          target.segments.push(seg);
+          target.byStartIndex.set(segStart, seg);
           if (isProse) {
-            byProseChild.set(item.child, seg);
+            target.byProseChild.set(item.child, seg);
           }
-          byCloserChild.set(item.child, seg);
-          byFirstChild.set(firstWorkChild, seg);
+          target.byCloserChild.set(item.child, seg);
+          target.byFirstChild.set(firstWorkChild, seg);
         }
       }
       segStart = null;
@@ -734,8 +769,21 @@ function buildWorkRollupScan(
       firstRealWorkIndex = null;
     }
   }
+}
 
-  return { segments, byStartIndex, byProseChild, byCloserChild, byFirstChild };
+function buildWorkRollupScan(
+  children: readonly unknown[],
+  classified: readonly ClassifiedChatChild[],
+): WorkRollupScan {
+  const scan: WorkRollupScan = {
+    segments: [],
+    byStartIndex: new Map<number, WorkRollupSegment>(),
+    byProseChild: new Map<object, WorkRollupSegment>(),
+    byCloserChild: new Map<object, WorkRollupSegment>(),
+    byFirstChild: new Map<object, WorkRollupSegment>(),
+  };
+  scanSegmentsRange(children, classified, 0, scan);
+  return scan;
 }
 
 export function scanChatWorkRollups(children: readonly unknown[]): WorkRollupScan {
@@ -747,7 +795,10 @@ export function scanChatWorkRollups(children: readonly unknown[]): WorkRollupSca
 }
 
 interface CachedContainerScan {
-  layoutVersion: number;
+  globalVersion: number;
+  timingVersion: number;
+  containerVersion: number;
+  scanRevision: number;
   toolViewMode: string;
   globalExpanded: boolean;
   len: number;
@@ -761,18 +812,53 @@ interface CachedContainerScan {
 
 const containerScanCache = new WeakMap<object, CachedContainerScan>();
 
-function getOrBuildContainerScan(container: { children?: unknown[] }): WorkRollupScan {
+function findDirtyIndexFromRecentTiming(
+  children: readonly unknown[],
+  recentTimestamps: readonly number[],
+): number | undefined {
+  if (recentTimestamps.length === 0) return undefined;
+  const searchStart = Math.max(0, children.length - 32);
+  let minIdx = Number.POSITIVE_INFINITY;
+  for (let t = 0; t < recentTimestamps.length; t++) {
+    const targetTs = recentTimestamps[t]!;
+    let found = -1;
+    for (let i = children.length - 1; i >= searchStart; i--) {
+      const c = children[i];
+      if (!isAssistantMessageComponent(c)) continue;
+      const msgTs = (c as { lastMessage?: { timestamp?: unknown } }).lastMessage?.timestamp;
+      if (msgTs === targetTs) {
+        found = i;
+        break;
+      }
+    }
+    if (found < 0) return undefined;
+    if (found < minIdx) minIdx = found;
+  }
+  return minIdx === Number.POSITIVE_INFINITY ? undefined : minIdx;
+}
+
+function isScanResetKind(kind: ClassifiedChatChild["kind"]): boolean {
+  return kind === "prose" || kind === "closer" || kind === "active" || kind === "boundary";
+}
+
+function getOrBuildContainerScanEntry(
+  container: { children?: unknown[] },
+): CachedContainerScan {
   const children = container.children ?? [];
   const len = children.length;
   const state = getState();
-  const curVer = getChatLayoutVersion();
+  const curGlobalVer = getChatLayoutVersion();
+  const curTimingVer = getTimingVersion();
+  const curContainerVer = getContainerVersion(container);
   const first = len > 0 ? children[0] : undefined;
   const last = len > 0 ? children[len - 1] : undefined;
   const hit = containerScanCache.get(container);
 
   if (
     hit &&
-    hit.layoutVersion === curVer &&
+    hit.globalVersion === curGlobalVer &&
+    hit.timingVersion === curTimingVer &&
+    hit.containerVersion === curContainerVer &&
     hit.toolViewMode === state.toolViewMode &&
     hit.globalExpanded === state.globalExpanded &&
     hit.len === len &&
@@ -804,7 +890,154 @@ function getOrBuildContainerScan(container: { children?: unknown[] }): WorkRollu
       }
     }
     if (tailOk) {
-      return hit.scan;
+      return hit;
+    }
+  }
+
+  // Incremental suffix rescan when only a suffix of chatContainer mutated or timing updated.
+  if (
+    hit &&
+    hit.globalVersion === curGlobalVer &&
+    hit.toolViewMode === state.toolViewMode &&
+    hit.globalExpanded === state.globalExpanded &&
+    len > 0 &&
+    hit.len > 0 &&
+    hit.first === first
+  ) {
+    let dirtyFrom: number | undefined;
+    let canIncremental = true;
+
+    if (hit.containerVersion !== curContainerVer) {
+      const changes = getContainerChangesSince(container, hit.containerVersion);
+      if (changes.kind === "partial") {
+        dirtyFrom = changes.minIndex;
+      } else if (changes.kind === "full") {
+        canIncremental = false;
+      }
+    } else if (len !== hit.len || last !== hit.last) {
+      // Direct .children mutation bypassing addChild/removeChild.
+      canIncremental = false;
+    }
+
+    if (canIncremental && hit.timingVersion !== curTimingVer) {
+      const updatedTs = getTimingTimestampsSince(hit.timingVersion);
+      const timingIdx =
+        updatedTs === undefined
+          ? undefined
+          : updatedTs.length === 0
+            ? children.length
+            : findDirtyIndexFromRecentTiming(children, updatedTs);
+      if (timingIdx === undefined) {
+        canIncremental = false;
+      } else if (timingIdx < children.length) {
+        dirtyFrom = dirtyFrom === undefined ? timingIdx : Math.min(dirtyFrom, timingIdx);
+      } else {
+        hit.timingVersion = curTimingVer;
+      }
+    }
+
+    if (canIncremental) {
+      // Also check any tracked active items and the trailing 4 items.
+      for (let i = 0; i < hit.activeIndices.length; i++) {
+        const idx = hit.activeIndices[i]!;
+        if (
+          idx >= len ||
+          children[idx] !== hit.childrenSnap[idx] ||
+          classifyChatChild(children[idx]) !== hit.classifiedSnap[idx]
+        ) {
+          dirtyFrom = dirtyFrom === undefined ? idx : Math.min(dirtyFrom, idx);
+        }
+      }
+      const tailStart = Math.max(0, Math.min(len, hit.len) - 4);
+      for (let idx = tailStart; idx < Math.min(len, hit.len); idx++) {
+        if (
+          children[idx] !== hit.childrenSnap[idx] ||
+          classifyChatChild(children[idx]) !== hit.classifiedSnap[idx]
+        ) {
+          dirtyFrom = dirtyFrom === undefined ? idx : Math.min(dirtyFrom, idx);
+        }
+      }
+    }
+
+    if (canIncremental && dirtyFrom !== undefined && dirtyFrom > 0 && dirtyFrom <= hit.len) {
+      const startReclassify = Math.min(dirtyFrom, len);
+      let suffixUnchanged = len === hit.len;
+      const newItems = new Array<ClassifiedChatChild>(len - startReclassify);
+      for (let i = startReclassify; i < len; i++) {
+        const child = children[i];
+        const item = classifyChatChild(child);
+        newItems[i - startReclassify] = item;
+        if (
+          suffixUnchanged &&
+          (child !== hit.childrenSnap[i] || item !== hit.classifiedSnap[i])
+        ) {
+          suffixUnchanged = false;
+        }
+      }
+
+      if (suffixUnchanged) {
+        // Check if any segment starting strictly after startReclassify had its leadBlank flip.
+        let leadOk = true;
+        const segs = hit.scan.segments;
+        for (let s = segs.length - 1; s >= 0; s--) {
+          const seg = segs[s]!;
+          if (seg.startIndex <= startReclassify) break;
+          if (needsLeadBlankBeforeIndex(children, hit.classifiedSnap, seg.startIndex) !== seg.leadBlank) {
+            leadOk = false;
+            break;
+          }
+        }
+        if (leadOk) {
+          hit.containerVersion = curContainerVer;
+          hit.timingVersion = curTimingVer;
+          hit.last = last;
+          return hit;
+        }
+      }
+
+      // Apply suffix updates to snapshots and activeIndices.
+      hit.childrenSnap.length = len;
+      hit.classifiedSnap.length = len;
+      const nextActive: number[] = [];
+      for (let i = 0; i < hit.activeIndices.length; i++) {
+        const idx = hit.activeIndices[i]!;
+        if (idx < startReclassify) nextActive.push(idx);
+      }
+      for (let i = startReclassify; i < len; i++) {
+        const item = newItems[i - startReclassify]!;
+        hit.childrenSnap[i] = children[i];
+        hit.classifiedSnap[i] = item;
+        if (item.kind === "active") nextActive.push(i);
+      }
+      hit.activeIndices = nextActive;
+
+      // Walk backwards from startReclassify - 1 to the nearest segment reset boundary.
+      let rescanStart = 0;
+      for (let k = startReclassify - 1; k >= 0; k--) {
+        if (isScanResetKind(hit.classifiedSnap[k]!.kind)) {
+          rescanStart = k + 1;
+          break;
+        }
+      }
+
+      // Pop any segments whose closer is at or after rescanStart (or whose startIndex >= startReclassify).
+      const segs = hit.scan.segments;
+      while (segs.length > 0 && segs[segs.length - 1]!.closerIndex >= rescanStart) {
+        const dropped = segs.pop()!;
+        hit.scan.byStartIndex.delete(dropped.startIndex);
+        if (dropped.isProseCloser) hit.scan.byProseChild.delete(dropped.proseChild);
+        hit.scan.byCloserChild.delete(dropped.closerChild);
+        hit.scan.byFirstChild.delete(dropped.firstWorkChild);
+      }
+
+      scanSegmentsRange(children, hit.classifiedSnap, rescanStart, hit.scan);
+      hit.len = len;
+      hit.first = first;
+      hit.last = last;
+      hit.containerVersion = curContainerVer;
+      hit.timingVersion = curTimingVer;
+      hit.scanRevision += 1;
+      return hit;
     }
   }
 
@@ -836,16 +1069,21 @@ function getOrBuildContainerScan(container: { children?: unknown[] }): WorkRollu
       }
     }
     if (leadBlanksMatch) {
-      hit.layoutVersion = curVer;
+      hit.globalVersion = curGlobalVer;
+      hit.timingVersion = curTimingVer;
+      hit.containerVersion = curContainerVer;
       hit.toolViewMode = state.toolViewMode;
       hit.globalExpanded = state.globalExpanded;
-      return hit.scan;
+      return hit;
     }
   }
 
   const scan = buildWorkRollupScan(children, classified);
-  containerScanCache.set(container, {
-    layoutVersion: curVer,
+  const entry: CachedContainerScan = {
+    globalVersion: curGlobalVer,
+    timingVersion: curTimingVer,
+    containerVersion: curContainerVer,
+    scanRevision: (hit?.scanRevision ?? 0) + 1,
     toolViewMode: state.toolViewMode,
     globalExpanded: state.globalExpanded,
     len,
@@ -855,8 +1093,13 @@ function getOrBuildContainerScan(container: { children?: unknown[] }): WorkRollu
     classifiedSnap: classified,
     activeIndices,
     scan,
-  });
-  return scan;
+  };
+  containerScanCache.set(container, entry);
+  return entry;
+}
+
+function getOrBuildContainerScan(container: { children?: unknown[] }): WorkRollupScan {
+  return getOrBuildContainerScanEntry(container).scan;
 }
 
 function computeSegmentDurationMs(seg: WorkRollupSegment): number | undefined {
@@ -1176,7 +1419,14 @@ function getScanForParent(parent: { children?: unknown[] } | null): WorkRollupSc
 
 function hasOpenRollupHeaderAbove(node: unknown): boolean {
   if (!node || typeof node !== "object" || !isRollupModeActive()) return false;
+  if (!hasAnyExpandOverride()) return false;
   const parent = getParent(node);
+  if (!parent || !Array.isArray(parent.children) || parent.children.length < 2) {
+    return false;
+  }
+  // A child at the tail of chatContainer cannot have a closer after it yet.
+  const idx = getChildIndex(node);
+  if (idx < 0 || idx >= parent.children.length - 1) return false;
   const scan = getScanForParent(parent);
   const seg = scan?.byFirstChild.get(node);
   if (!seg) return false;
@@ -1198,7 +1448,7 @@ export function toggleWorkRollupAt(closerTarget: object): boolean {
   setWorkRollupExpanded(closerTarget, next);
   const parent = getParent(closerTarget);
   if (parent && Array.isArray(parent.children)) {
-    const scan = scanChatWorkRollups(parent.children);
+    const scan = getOrBuildContainerScan(parent);
     const seg = scan.byCloserChild.get(closerTarget);
     if (seg) {
       relayoutChild(seg.firstWorkChild);
@@ -1246,17 +1496,46 @@ export async function installWorkRollupPatch(): Promise<() => void> {
       children: Array<{ component: unknown; height: number }>;
     };
     render: (width: number) => string[];
+    handleMouse?: (event: {
+      x?: number;
+      y?: number;
+      screenX?: number;
+      screenY?: number;
+      width?: number;
+      height?: number;
+    }) => unknown;
+    handleInput?: (data: string) => void;
   };
 
   const prevRender = proto.render;
+  const prevHandleMouse = proto.handleMouse;
   const headerCache = new WeakMap<object, RollupHeaderCache>();
   const onClickCache = new WeakMap<object, () => void>();
   const openHeaderFirstChildren = new Set<object>();
 
   interface ChatFrameCache {
     modeKey: number;
+    toolViewMode: string;
+    globalExpanded: boolean;
+    tuiMode: string;
+    clickFoldReady: boolean;
+    viewportHoverActive: boolean;
+    inlineHoveredFoldId: string | undefined;
+    themeSample: string;
+    globalVersion: number;
+    timingVersion: number;
+    containerVersion: number;
+    invalidateVersion: number;
+    foldHandlersEpoch: number;
+    activeThinkingCount: number;
+    scanRevision: number;
+    childrenLen: number;
+    firstChild: unknown;
+    lastChild: unknown;
     slotKeys: unknown[];
     slotLineOffsets: number[];
+    childToSlot: Map<unknown, number>;
+    dynamicSlots: number[];
     childLines: ChatChildLines;
     mouseLayout: {
       width: number;
@@ -1264,6 +1543,40 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     };
   }
   const chatFrameCache = new WeakMap<object, ChatFrameCache>();
+
+  const isStaticChatChild = (child: unknown): boolean => {
+    if (!child || typeof child !== "object") return true;
+    if (Object.hasOwn(child, "render")) return false;
+    if (
+      child.constructor === Spacer &&
+      typeof (child as { lines?: unknown }).lines === "number"
+    ) {
+      return true;
+    }
+    if (isUserMessageComponent(child)) return true;
+    if (isAssistantMessageComponent(child)) {
+      const amc = child as {
+        isStreaming?: boolean;
+        lastMessage?: { timestamp?: number };
+      };
+      if (amc.isStreaming) return false;
+      const ts = amc.lastMessage?.timestamp;
+      if (typeof ts === "number" && getState().activeByTimestamp.has(ts)) return false;
+      return true;
+    }
+    if (isToolNode(child)) {
+      const t = child as { isPartial?: boolean; result?: unknown; argsPending?: boolean };
+      if (t.argsPending || isToolRunningLike(t)) return false;
+      return true;
+    }
+    if (isCustomChromeComponent(child)) {
+      // Expanded custom renderers (e.g. slash subagent results) can pull external live state.
+      return !(child as { _expanded?: boolean })._expanded;
+    }
+    const ctorName = (child as { constructor?: { name?: string } }).constructor?.name;
+    if (ctorName === "CompactionSummaryMessageComponent") return true;
+    return false;
+  };
 
   const renderChildFast = (child: RenderableChild | undefined, width: number): string[] => {
     if (!child) return EMPTY_LINES as string[];
@@ -1275,6 +1588,51 @@ export async function installWorkRollupPatch(): Promise<() => void> {
       return spacerLinesArray((child as unknown as { lines: number }).lines);
     }
     return child.render(width);
+  };
+
+  const dispatchMouseEventLocal = (
+    component: unknown,
+    event: {
+      x?: number;
+      y?: number;
+      screenX?: number;
+      screenY?: number;
+      width?: number;
+      height?: number;
+    },
+  ): unknown => {
+    const c = component as {
+      handleMouse?: (e: unknown) => unknown;
+      handleInput?: unknown;
+    } | undefined;
+    const result = c?.handleMouse?.(event) as
+      | ({
+          handled?: boolean;
+          capture?: boolean;
+          focus?: boolean;
+          target?: unknown;
+          focusTarget?: unknown;
+        } & Record<string, unknown>)
+      | undefined;
+    if (!result) return undefined;
+    if ("target" in result) {
+      return result.focus && typeof c?.handleInput === "function"
+        ? { ...result, focusTarget: component }
+        : result;
+    }
+    if (!result.handled && !result.capture && !result.focus) return undefined;
+    return {
+      ...result,
+      handled: true,
+      ...(result.focus ? { focusTarget: component } : {}),
+      target: {
+        component,
+        originX: (event.screenX ?? 0) - (event.x ?? 0),
+        originY: (event.screenY ?? 0) - (event.y ?? 0),
+        width: event.width ?? 0,
+        height: event.height ?? 0,
+      },
+    };
   };
 
   setWorkRollupHooks({
@@ -1301,10 +1659,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
 
     const summary = getSegmentSummary(seg);
     const state = getState();
-    const hovered =
-      state.tuiMode === "fullscreen" &&
-      state.clickFoldReady &&
-      state.hoveredFoldId === id;
+    const hovered = isInlineFoldHovered(id);
 
     const hit = headerCache.get(seg.closerChild);
     if (
@@ -1355,6 +1710,147 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     return lines;
   };
 
+  interface FrameMetaSnapshot {
+    toolViewMode: string;
+    globalExpanded: boolean;
+    tuiMode: string;
+    clickFoldReady: boolean;
+    viewportHoverActive: boolean;
+    inlineHoveredFoldId: string | undefined;
+    themeSample: string;
+    globalVersion: number;
+    timingVersion: number;
+    containerVersion: number;
+    invalidateVersion: number;
+    foldHandlersEpoch: number;
+    activeThinkingCount: number;
+    scanRevision: number;
+    childrenLen: number;
+    firstChild: unknown;
+    lastChild: unknown;
+  }
+
+  const updateFrameMeta = (frame: ChatFrameCache, meta: FrameMetaSnapshot): void => {
+    frame.toolViewMode = meta.toolViewMode;
+    frame.globalExpanded = meta.globalExpanded;
+    frame.tuiMode = meta.tuiMode;
+    frame.clickFoldReady = meta.clickFoldReady;
+    frame.viewportHoverActive = meta.viewportHoverActive;
+    frame.inlineHoveredFoldId = meta.inlineHoveredFoldId;
+    frame.themeSample = meta.themeSample;
+    frame.globalVersion = meta.globalVersion;
+    frame.timingVersion = meta.timingVersion;
+    frame.containerVersion = meta.containerVersion;
+    frame.invalidateVersion = meta.invalidateVersion;
+    frame.foldHandlersEpoch = meta.foldHandlersEpoch;
+    frame.activeThinkingCount = meta.activeThinkingCount;
+    frame.scanRevision = meta.scanRevision;
+    frame.childrenLen = meta.childrenLen;
+    frame.firstChild = meta.firstChild;
+    frame.lastChild = meta.lastChild;
+  };
+
+  const applyDirtySlotsToFrame = (
+    container: typeof proto,
+    prev: ChatFrameCache,
+    width: number,
+    slotIndices: number[],
+    meta: FrameMetaSnapshot,
+  ): string[] => {
+    const slotCount = prev.slotKeys.length;
+    const prevParts = prev.childLines.parts;
+    let changedSlots: number[] | undefined;
+    let heightsMatch = true;
+    let nextParts: Array<readonly string[]> | undefined;
+
+    for (let i = 0; i < slotIndices.length; i++) {
+      const s = slotIndices[i]!;
+      const child = prev.childLines.children[s];
+      if (!child || child === NOOP_MOUSE_COMPONENT) continue;
+      const curOut = renderChildFast(child as RenderableChild, width);
+      const prevOut = prevParts[s]!;
+      if (curOut !== prevOut) {
+        if (!changedSlots) changedSlots = [];
+        changedSlots.push(s);
+        if (!nextParts) nextParts = prevParts.slice();
+        nextParts[s] = curOut;
+        if (curOut.length !== prevOut.length) {
+          heightsMatch = false;
+        }
+      }
+    }
+
+    updateFrameMeta(prev, meta);
+
+    if (!changedSlots) {
+      container.mouseLayout = prev.mouseLayout;
+      if ("childLines" in container) container.childLines = prev.childLines;
+      return prev.childLines.lines;
+    }
+
+    if (heightsMatch) {
+      const nextLines = prev.childLines.lines.slice();
+      for (let c = 0; c < changedSlots.length; c++) {
+        const s = changedSlots[c]!;
+        const offset = prev.slotLineOffsets[s]!;
+        const curOut = nextParts![s]!;
+        for (let j = 0; j < curOut.length; j++) {
+          nextLines[offset + j] = curOut[j]!;
+        }
+      }
+      prev.childLines = { ...prev.childLines, parts: nextParts!, lines: nextLines };
+      container.mouseLayout = prev.mouseLayout;
+      if ("childLines" in container) container.childLines = prev.childLines;
+      return nextLines;
+    }
+
+    // Fast tail-growth path: only the last slot changed height (live streaming!).
+    if (changedSlots.length === 1 && changedSlots[0] === slotCount - 1) {
+      const lastSlot = slotCount - 1;
+      const lastOffset = prev.slotLineOffsets[lastSlot]!;
+      const tailOut = nextParts![lastSlot]!;
+      const nextLines = prev.childLines.lines.slice(0, lastOffset);
+      for (let j = 0; j < tailOut.length; j++) {
+        nextLines.push(tailOut[j]!);
+      }
+      const nextMouseChildren = prev.mouseLayout.children.slice();
+      nextMouseChildren[lastSlot] = {
+        component: nextMouseChildren[lastSlot]!.component,
+        height: tailOut.length,
+      };
+      const mouseLayout = { width, children: nextMouseChildren };
+      prev.mouseLayout = mouseLayout;
+      prev.childLines = { ...prev.childLines, parts: nextParts!, lines: nextLines };
+      container.mouseLayout = mouseLayout;
+      if ("childLines" in container) container.childLines = prev.childLines;
+      return nextLines;
+    }
+
+    // Earlier slot changed height: rebuild offsets & lines from already-cached parts.
+    const slotLineOffsets = new Array<number>(slotCount);
+    const lines: string[] = [];
+    for (let s = 0; s < slotCount; s++) {
+      slotLineOffsets[s] = lines.length;
+      const out = nextParts![s]!;
+      for (let j = 0; j < out.length; j++) {
+        lines.push(out[j]!);
+      }
+    }
+    const mouseLayout = {
+      width,
+      children: prev.childLines.children.map((component, idx) => ({
+        component,
+        height: nextParts![idx]!.length,
+      })),
+    };
+    prev.slotLineOffsets = slotLineOffsets;
+    prev.mouseLayout = mouseLayout;
+    prev.childLines = { ...prev.childLines, parts: nextParts!, lines };
+    container.mouseLayout = mouseLayout;
+    if ("childLines" in container) container.childLines = prev.childLines;
+    return lines;
+  };
+
   const assembleOrReuseFrame = (
     container: typeof proto,
     width: number,
@@ -1362,6 +1858,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     slotKeys: unknown[],
     slotOutputs: Array<readonly string[]>,
     buildMouseChildren: () => unknown[],
+    meta: FrameMetaSnapshot,
   ): string[] => {
     const prev = chatFrameCache.get(container);
     const slotCount = slotOutputs.length;
@@ -1390,6 +1887,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
       }
 
       if (keysAndHeightsMatch) {
+        updateFrameMeta(prev, meta);
         if (changedSlots.length === 0) {
           container.mouseLayout = prev.mouseLayout;
           if ("childLines" in container) container.childLines = prev.childLines;
@@ -1422,6 +1920,17 @@ export async function installWorkRollupPatch(): Promise<() => void> {
       }
     }
     const children = buildMouseChildren();
+    const childToSlot = new Map<unknown, number>();
+    const dynamicSlots: number[] = [];
+    for (let s = 0; s < slotCount; s++) {
+      const comp = children[s];
+      if (comp && comp !== NOOP_MOUSE_COMPONENT) {
+        childToSlot.set(comp, s);
+        if (!isStaticChatChild(comp)) {
+          dynamicSlots.push(s);
+        }
+      }
+    }
     const mouseLayout = {
       width,
       children: children.map((component, i) => ({ component, height: slotOutputs[i]!.length })),
@@ -1429,7 +1938,16 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     const childLines = { width, children, parts: slotOutputs, lines };
     container.mouseLayout = mouseLayout;
     if ("childLines" in container) container.childLines = childLines;
-    chatFrameCache.set(container, { modeKey, slotKeys, slotLineOffsets, childLines, mouseLayout });
+    chatFrameCache.set(container, {
+      modeKey,
+      ...meta,
+      slotKeys,
+      slotLineOffsets,
+      childToSlot,
+      dynamicSlots,
+      childLines,
+      mouseLayout,
+    });
     return lines;
   };
 
@@ -1447,8 +1965,121 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     }
 
     const children = this.children;
+    const len = children.length;
+    const firstChild = children[0];
+    const lastChild = children[len - 1];
+    const state = getState();
+    const rollupActive = isRollupModeActive();
+    const curGlobalVer = getChatLayoutVersion();
+    const curTimingVer = getTimingVersion();
+    const curContainerVer = getContainerVersion(this);
+    const curInvalidateVer = getContainerInvalidateVersion(this);
+    const curFoldEpoch = getFoldHandlersEpoch();
+    const curActiveThinking = state.activeByTimestamp.size;
+    const passThemeSample = theme.fg("muted", "m");
+    const inlineHoveredFoldId = state.viewportHoverActive ? undefined : state.hoveredFoldId;
 
-    if (!isRollupModeActive()) {
+    const prev = chatFrameCache.get(this);
+
+    const scanEntry = rollupActive ? getOrBuildContainerScanEntry(this) : undefined;
+    const scan = scanEntry?.scan;
+    const modeKey = rollupActive && scan && scan.segments.length > 0 ? 1 : 0;
+    const scanRevision = scanEntry?.scanRevision ?? 0;
+
+    const meta: FrameMetaSnapshot = {
+      toolViewMode: state.toolViewMode,
+      globalExpanded: state.globalExpanded,
+      tuiMode: state.tuiMode,
+      clickFoldReady: state.clickFoldReady,
+      viewportHoverActive: state.viewportHoverActive,
+      inlineHoveredFoldId,
+      themeSample: passThemeSample,
+      globalVersion: curGlobalVer,
+      timingVersion: curTimingVer,
+      containerVersion: curContainerVer,
+      invalidateVersion: curInvalidateVer,
+      foldHandlersEpoch: curFoldEpoch,
+      activeThinkingCount: curActiveThinking,
+      scanRevision,
+      childrenLen: len,
+      firstChild,
+      lastChild,
+    };
+
+    // O(1) clean-frame & O(dirty) partial-slot fast path:
+    // Re-renders ONLY dynamic/mutated slots instead of looping over thousands of frozen turns.
+    if (
+      prev &&
+      prev.childLines.width === width &&
+      prev.modeKey === modeKey &&
+      prev.toolViewMode === state.toolViewMode &&
+      prev.globalExpanded === state.globalExpanded &&
+      prev.tuiMode === state.tuiMode &&
+      prev.clickFoldReady === state.clickFoldReady &&
+      prev.viewportHoverActive === state.viewportHoverActive &&
+      prev.inlineHoveredFoldId === inlineHoveredFoldId &&
+      prev.themeSample === passThemeSample &&
+      prev.globalVersion === curGlobalVer &&
+      (prev.timingVersion === curTimingVer || modeKey === 0 || scanRevision === prev.scanRevision) &&
+      prev.invalidateVersion === curInvalidateVer &&
+      prev.foldHandlersEpoch === curFoldEpoch &&
+      prev.activeThinkingCount === curActiveThinking &&
+      prev.scanRevision === scanRevision &&
+      prev.childrenLen === len &&
+      prev.firstChild === firstChild &&
+      prev.lastChild === lastChild
+    ) {
+      if (prev.containerVersion === curContainerVer) {
+        if (prev.dynamicSlots.length === 0) {
+          this.mouseLayout = prev.mouseLayout;
+          if ("childLines" in this) this.childLines = prev.childLines;
+          return prev.childLines.lines;
+        }
+        if (modeKey === 1) (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = scan;
+        try {
+          return applyDirtySlotsToFrame(this, prev, width, prev.dynamicSlots, meta);
+        } finally {
+          if (modeKey === 1) (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = undefined;
+        }
+      }
+
+      const changes = getContainerChangesSince(this, prev.containerVersion);
+      if (changes.kind === "partial" && !changes.hasStructural) {
+        const slotSet = new Set<number>(prev.dynamicSlots);
+        for (const mutated of changes.mutatedChildren) {
+          const slotIdx = prev.childToSlot.get(mutated);
+          if (slotIdx !== undefined) {
+            slotSet.add(slotIdx);
+            if (!isStaticChatChild(mutated) && !prev.dynamicSlots.includes(slotIdx)) {
+              prev.dynamicSlots.push(slotIdx);
+            }
+          }
+        }
+        // Prune dynamicSlots that have finished streaming/running (already queued in slotSet for final paint).
+        for (let d = prev.dynamicSlots.length - 1; d >= 0; d--) {
+          const s = prev.dynamicSlots[d]!;
+          const comp = prev.childLines.children[s];
+          if (isStaticChatChild(comp)) {
+            prev.dynamicSlots.splice(d, 1);
+          }
+        }
+        const dirtyList = slotSet.size > 0 ? Array.from(slotSet) : [];
+        if (dirtyList.length === 0) {
+          updateFrameMeta(prev, meta);
+          this.mouseLayout = prev.mouseLayout;
+          if ("childLines" in this) this.childLines = prev.childLines;
+          return prev.childLines.lines;
+        }
+        if (modeKey === 1) (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = scan;
+        try {
+          return applyDirtySlotsToFrame(this, prev, width, dirtyList, meta);
+        } finally {
+          if (modeKey === 1) (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = undefined;
+        }
+      }
+    }
+
+    if (!rollupActive) {
       (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = undefined;
       if (openHeaderFirstChildren.size > 0) {
         for (const c of children) {
@@ -1465,11 +2096,10 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         slotKeys[i] = child;
         slotOutputs[i] = renderChildFast(child, width);
       }
-      return assembleOrReuseFrame(this, width, 0, slotKeys, slotOutputs, () => slotKeys);
+      return assembleOrReuseFrame(this, width, 0, slotKeys, slotOutputs, () => slotKeys, meta);
     }
 
-    const scan = getOrBuildContainerScan(this);
-    if (scan.segments.length === 0) {
+    if (!scan || scan.segments.length === 0) {
       (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = undefined;
       const n = children.length;
       const slotKeys = new Array<unknown>(n);
@@ -1479,12 +2109,11 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         slotKeys[i] = child;
         slotOutputs[i] = renderChildFast(child, width);
       }
-      return assembleOrReuseFrame(this, width, 0, slotKeys, slotOutputs, () => slotKeys);
+      return assembleOrReuseFrame(this, width, 0, slotKeys, slotOutputs, () => slotKeys, meta);
     }
 
     (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = scan;
     try {
-      const passThemeSample = theme.fg("muted", "m");
       const slotKeys: unknown[] = [];
       const slotOutputs: Array<readonly string[]> = [];
 
@@ -1529,34 +2158,99 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         i = seg.endIndex + 1;
       }
 
-      return assembleOrReuseFrame(this, width, 1, slotKeys, slotOutputs, () => {
-        const mouseChildren: unknown[] = [];
-        let cursor = 0;
-        while (cursor < children.length) {
-          const seg = scan.byStartIndex.get(cursor);
-          if (!seg) {
-            mouseChildren.push(children[cursor]);
-            cursor += 1;
-            continue;
-          }
-          const open = slotKeys[mouseChildren.length] === seg;
-          mouseChildren.push(NOOP_MOUSE_COMPONENT);
-          if (open) {
-            for (let k = seg.startIndex; k <= seg.endIndex; k++) {
-              mouseChildren.push(children[k]);
+      // Refresh meta versions in case ensureRollupSeeded / relayoutChild mutated them during pass.
+      meta.globalVersion = getChatLayoutVersion();
+      meta.containerVersion = getContainerVersion(this);
+
+      return assembleOrReuseFrame(
+        this,
+        width,
+        1,
+        slotKeys,
+        slotOutputs,
+        () => {
+          const mouseChildren: unknown[] = [];
+          let cursor = 0;
+          while (cursor < children.length) {
+            const seg = scan.byStartIndex.get(cursor);
+            if (!seg) {
+              mouseChildren.push(children[cursor]);
+              cursor += 1;
+              continue;
             }
+            const open = slotKeys[mouseChildren.length] === seg;
+            mouseChildren.push(NOOP_MOUSE_COMPONENT);
+            if (open) {
+              for (let k = seg.startIndex; k <= seg.endIndex; k++) {
+                mouseChildren.push(children[k]);
+              }
+            }
+            cursor = seg.endIndex + 1;
           }
-          cursor = seg.endIndex + 1;
-        }
-        return mouseChildren;
-      });
+          return mouseChildren;
+        },
+        meta,
+      );
     } finally {
       (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = undefined;
     }
   };
 
+  if (typeof prevHandleMouse === "function") {
+    proto.handleMouse = function (this: typeof proto, event) {
+      const cached = chatFrameCache.get(this);
+      if (
+        cached &&
+        event &&
+        typeof event.y === "number" &&
+        typeof event.width === "number" &&
+        typeof event.height === "number" &&
+        cached.childLines.width === event.width &&
+        this.childLines === cached.childLines
+      ) {
+        if (
+          event.y < 0 ||
+          event.y >= event.height ||
+          event.y >= cached.childLines.lines.length
+        ) {
+          return undefined;
+        }
+        const offsets = cached.slotLineOffsets;
+        const n = offsets.length;
+        if (n === 0) return undefined;
+        let lo = 0;
+        let hi = n - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (offsets[mid]! <= event.y) lo = mid;
+          else hi = mid - 1;
+        }
+        const childY = offsets[lo]!;
+        const childHeight = cached.childLines.parts[lo]!.length;
+        if (event.y >= childY && event.y < childY + childHeight) {
+          const child = cached.childLines.children[lo];
+          if (!child || child === NOOP_MOUSE_COMPONENT) return undefined;
+          const result = dispatchMouseEventLocal(child, {
+            ...event,
+            y: event.y - childY,
+            height: childHeight,
+          }) as ({ focus?: boolean } & Record<string, unknown>) | undefined;
+          if (result?.focus && typeof this.handleInput === "function") {
+            return { ...result, focusTarget: this };
+          }
+          return result;
+        }
+        return undefined;
+      }
+      return prevHandleMouse.call(this, event);
+    };
+  }
+
   return () => {
     proto.render = prevRender;
+    if (typeof prevHandleMouse === "function") {
+      proto.handleMouse = prevHandleMouse;
+    }
     getState().workRollupInstalled = false;
     setWorkRollupHooks(undefined);
   };

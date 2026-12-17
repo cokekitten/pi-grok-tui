@@ -45,6 +45,7 @@ initTheme("dark", false);
 function getRealCodemodeDefinition() {
   let captured;
   createCodemodeExtension()({
+    on() {},
     getSettings: () => ({}),
     getAllTools: () => [],
     appendEntry() {},

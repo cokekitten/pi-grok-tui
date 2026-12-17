@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { Spacer, Text, TuiAltScreen, ScrollView, Container, VStack } from "@earendil-works/pi-tui";
 import {
   AssistantMessageComponent,
+  CustomMessageComponent,
   ToolExecutionComponent,
   UserMessageComponent,
   createCodemodeExtension,
@@ -38,6 +39,8 @@ import {
 import { applyGlobalThinkingToggle } from "./extensions/thinking-click.ts";
 import { installThinkingPatch } from "./extensions/thinking-patch.ts";
 import { ThinkingScrollComponent } from "./extensions/thinking-render.ts";
+import { installCustomMessageCollapsePatch } from "./extensions/custom-message-collapse.ts";
+import { findUserMessageTarget, markUserMessageRows } from "./extensions/prompt-jump-core.ts";
 import { installToolCollapsePatch } from "./extensions/tool-collapse.ts";
 import { installUserMessageStylePatch } from "./extensions/user-message-style.ts";
 import { installWorkRollupPatch, rollupFoldId } from "./extensions/work-rollup.ts";
@@ -348,6 +351,7 @@ describe("parent-stamp O(1) sibling index & chatContainer work-rollup frame cach
   it("reuses exact chat.render lines & mouseLayout across scroll frames and keeps large multi-turn scroll sub-2ms/frame", async () => {
     let codemodeDef;
     createCodemodeExtension()({
+      on() {},
       getSettings: () => ({}),
       getAllTools: () => [],
       appendEntry() {},
@@ -518,5 +522,286 @@ describe("parent-stamp O(1) sibling index & chatContainer work-rollup frame cach
     } finally {
       cleanups.reverse().forEach((fn) => fn());
     }
+  });
+
+  it("paints fullscreen hover via viewport post-pass without rerendering chatContainer on hover or wheel", async () => {
+    const cleanups = [
+      installClickFoldPatch(),
+      installParentStamp(),
+      await installThinkingPatch(),
+      await installToolCollapsePatch(),
+      await installUserMessageStylePatch(),
+      await installWorkRollupPatch(),
+    ];
+    let tui;
+    try {
+      let onInput;
+      const term = {
+        columns: 100,
+        rows: 20,
+        start(cb) {
+          onInput = cb;
+        },
+        stop() {},
+        write() {},
+        hideCursor() {},
+        showCursor() {},
+      };
+      const chat = new Container();
+      const mdTheme = getMarkdownTheme();
+      const uiStub = { requestRender() {} };
+      for (let t = 0; t < 20; t++) {
+        const base = 1760000000000 + t * 10000;
+        chat.addChild(new Spacer(1));
+        chat.addChild(new UserMessageComponent("Prompt " + t, mdTheme, 1, []));
+        const a = new AssistantMessageComponent(undefined, false, mdTheme, "Thinking...", 1, []);
+        a.updateContent(
+          {
+            role: "assistant",
+            timestamp: base,
+            stopReason: "toolUse",
+            content: [
+              { type: "thinking", thinking: "Step " + t },
+              { type: "toolCall", id: "r-" + t, name: "read", arguments: { path: "f.ts" } },
+            ],
+          },
+          false,
+        );
+        chat.addChild(a);
+        const tool = new ToolExecutionComponent("read", "r-" + t, { path: "f.ts" }, {}, undefined, uiStub, "/proj");
+        tool.setArgsComplete();
+        tool.updateResult({ content: [{ type: "text", text: "ok" }], timestamp: base + 200 }, false);
+        chat.addChild(tool);
+        const prose = new AssistantMessageComponent(undefined, false, mdTheme, "Thinking...", 1, []);
+        prose.updateContent(
+          {
+            role: "assistant",
+            timestamp: base + 500,
+            stopReason: "stop",
+            content: [{ type: "text", text: "Answer " + t + "\nLine 2\nLine 3" }],
+          },
+          false,
+        );
+        chat.addChild(prose);
+      }
+
+      const scroll = new ScrollView(chat, { primary: true, follow: "end", scrollbar: "always" });
+      const root = new VStack([
+        { component: scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+        { component: new Text("FOOTER", 0, 0), basis: 1, shrink: 0, minSize: 1 },
+      ]);
+      tui = new TuiAltScreen(term, false, undefined, { wheelScrollLines: 2 });
+      tui.setLayoutRoot(root);
+      tui.start();
+      tui.renderNow();
+
+      let chatRenders = 0;
+      const origRender = chat.render.bind(chat);
+      chat.render = (w) => {
+        chatRenders += 1;
+        return origRender(w);
+      };
+
+      const hoverBg = `48;2;${HOVER_BG.r};${HOVER_BG.g};${HOVER_BG.b}`;
+      const foldRow = tui.previousScreen.findIndex((l) => l.includes("pi-grok-tui/v1/fold/"));
+      assert.ok(foldRow >= 0, "expected a visible fold row");
+
+      // Hovering must request a view-only render (contentChanged stays false, 0 chat renders)
+      onInput(`\x1b[<35;6;${foldRow + 1}M`);
+      assert.equal(tui.contentChanged, false);
+      tui.doRender();
+      assert.equal(chatRenders, 0, "hover must not rerender chatContainer");
+      assert.ok(tui.previousScreen[foldRow].includes(hoverBg), "hovered row must carry HOVER_BG");
+      assert.ok(/[│┃]/.test(tui.previousScreen[foldRow]), "scrollbar cell must stay intact");
+
+      // Wheel scroll clears hover via view-only render (0 chat renders)
+      onInput(`\x1b[<64;6;${foldRow + 1}M`);
+      assert.equal(tui.contentChanged, false);
+      tui.doRender();
+      assert.equal(chatRenders, 0, "wheel clear must not rerender chatContainer");
+      assert.equal(getState().hoveredFoldId, undefined);
+      assert.equal(
+        tui.previousScreen.some((l) => l.includes(hoverBg)),
+        false,
+        "hover wash must clear on wheel scroll",
+      );
+
+      // Hovering then clicking still expands the rollup
+      const foldRow2 = tui.previousScreen.findIndex((l) => l.includes("pi-grok-tui/v1/fold/"));
+      assert.ok(foldRow2 >= 0);
+      const beforeHeight = tui.currentLayout.root.children[0].scrollContentLines.length;
+      onInput(`\x1b[<35;6;${foldRow2 + 1}M`);
+      tui.doRender();
+      assert.equal(chatRenders, 0);
+      onInput(`\x1b[<0;6;${foldRow2 + 1}M`);
+      onInput(`\x1b[<0;6;${foldRow2 + 1}m`);
+      tui.doRender();
+      assert.equal(chatRenders, 1, "click expand should rerender chatContainer once");
+      assert.ok(tui.currentLayout.root.children[0].scrollContentLines.length > beforeHeight);
+    } finally {
+      tui?.stop({ output: "none" });
+      cleanups.reverse().forEach((fn) => fn());
+    }
+  });
+
+  it("isolates chatContainer from unrelated Container mutations and streams tail updates without repainting history", async () => {
+    const cleanups = [
+      installParentStamp(),
+      await installThinkingPatch(),
+      await installToolCollapsePatch(),
+      await installCustomMessageCollapsePatch(),
+      await installUserMessageStylePatch(),
+      await installWorkRollupPatch(),
+    ];
+    try {
+      const chat = new Container();
+      const mdTheme = getMarkdownTheme();
+      const uiStub = { requestRender() {} };
+      let firstProse;
+      let firstCustom;
+
+      for (let t = 0; t < 40; t++) {
+        const base = 1761000000000 + t * 10000;
+        chat.addChild(new Spacer(1));
+        chat.addChild(new UserMessageComponent("Turn " + t, mdTheme, 1, []));
+        const cm = new CustomMessageComponent(
+          { role: "custom", customType: "intercom_message", content: "From worker: ok " + t, display: true, timestamp: base + 100 },
+          undefined,
+          mdTheme,
+          1,
+          [],
+        );
+        chat.addChild(cm);
+        if (!firstCustom) firstCustom = cm;
+        const prose = new AssistantMessageComponent(undefined, false, mdTheme, "Thinking...", 1, []);
+        prose.updateContent(
+          {
+            role: "assistant",
+            timestamp: base + 500,
+            stopReason: "stop",
+            content: [{ type: "text", text: "Completed turn " + t }],
+          },
+          false,
+        );
+        chat.addChild(prose);
+        if (!firstProse) firstProse = prose;
+      }
+
+      // Append a streaming assistant at the tail
+      const tailTs = 1762000000000;
+      const tail = new AssistantMessageComponent(undefined, false, mdTheme, "Thinking...", 1, []);
+      tail.updateContent(
+        {
+          role: "assistant",
+          timestamp: tailTs,
+          stopReason: "stop",
+          content: [{ type: "text", text: "Streaming line 0" }],
+        },
+        true,
+      );
+      chat.addChild(tail);
+
+      const frame1 = chat.render(100);
+      assert.ok(firstCustom.childLines, "CustomMessageComponent must populate childLines for Pi mouse routing");
+
+      // Spy on AssistantMessageComponent.prototype.render to count historical component paints
+      const amcProtoRender = AssistantMessageComponent.prototype.render;
+      let firstProsePaints = 0;
+      AssistantMessageComponent.prototype.render = function (width) {
+        if (this === firstProse) firstProsePaints += 1;
+        return amcProtoRender.call(this, width);
+      };
+      try {
+        // Unrelated container clear/addChild (e.g. status widget/spinner) must not touch frozen history
+        const unrelated = new Container();
+        for (let i = 0; i < 10; i++) {
+          unrelated.clear();
+          unrelated.addChild(new Text("spinner " + i, 0, 0));
+          const same = chat.render(100);
+          assert.equal(same, frame1);
+        }
+        assert.equal(firstProsePaints, 0, "unrelated Container updates must not rerender history");
+
+        // Streaming growth at tail must repaint only the tail slot, not earlier history
+        let text = "Streaming line 0";
+        let prevLen = frame1.length;
+        for (let i = 1; i <= 5; i++) {
+          text += "\nStreaming line " + i;
+          tail.updateContent(
+            {
+              role: "assistant",
+              timestamp: tailTs,
+              stopReason: "stop",
+              content: [{ type: "text", text }],
+            },
+            true,
+          );
+          const next = chat.render(100);
+          assert.ok(next.length > prevLen, "tail growth must append lines");
+          prevLen = next.length;
+        }
+        assert.equal(firstProsePaints, 0, "tail streaming must not rerender earlier prose turns");
+
+        // Finishing streaming updates tail once and returns to O(1) clean frames
+        tail.updateContent(
+          {
+            role: "assistant",
+            timestamp: tailTs,
+            stopReason: "stop",
+            content: [{ type: "text", text: text + "\nDone." }],
+          },
+          false,
+        );
+        const doneFrame = chat.render(100);
+        assert.equal(chat.render(100), doneFrame);
+        assert.equal(firstProsePaints, 0);
+      } finally {
+        AssistantMessageComponent.prototype.render = amcProtoRender;
+      }
+
+      // CustomMessageComponent.handleMouse must reuse childLines without re-rendering
+      const origCustomMainRender = firstCustom.children[1].render;
+      let customRenders = 0;
+      firstCustom.children[1].render = function (w) {
+        customRenders += 1;
+        return origCustomMainRender.call(this, w);
+      };
+      try {
+        firstCustom.handleMouse({
+          type: "move",
+          x: 2,
+          y: 0,
+          screenX: 2,
+          screenY: 0,
+          width: 100,
+          height: firstCustom.childLines.lines.length,
+        });
+        assert.equal(customRenders, 0, "CustomMessageComponent.handleMouse must reuse childLines");
+      } finally {
+        firstCustom.children[1].render = origCustomMainRender;
+      }
+    } finally {
+      cleanups.reverse().forEach((fn) => fn());
+    }
+  });
+
+  it("indexes prompt-jump user rows for O(log U) lookup across large transcript gaps", () => {
+    const lines = new Array(30000).fill("  output line with \x1b[38;5;244mstyled text\x1b[39m");
+    const u1 = markUserMessageRows(["", " ❯ first prompt ", ""]);
+    const u2 = markUserMessageRows(["", " ❯ second prompt ", ""]);
+    lines.splice(10, 3, ...u1);
+    lines.splice(15000, 3, ...u2);
+
+    assert.deepEqual(findUserMessageTarget(lines, 14999), { row: 10, preview: "❯ first prompt" });
+    assert.deepEqual(findUserMessageTarget(lines, 29999), { row: 15000, preview: "❯ second prompt" });
+    assert.equal(findUserMessageTarget(lines, 10), undefined);
+
+    const t0 = performance.now();
+    for (let i = 0; i < 200; i++) {
+      const target = findUserMessageTarget(lines, 29000 - i);
+      assert.equal(target?.row, 15000);
+    }
+    const avgMs = (performance.now() - t0) / 200;
+    assert.ok(avgMs < 0.2, "Expected <0.2ms per indexed findUserMessageTarget, got " + avgMs.toFixed(4) + "ms");
   });
 });

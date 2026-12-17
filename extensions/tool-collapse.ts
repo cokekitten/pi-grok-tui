@@ -29,14 +29,18 @@ import {
 } from "./internal-import.js";
 import {
   getChildIndex,
+  getContainerVersion,
   getNextSibling,
+  getParent,
   getPreviousSibling,
   getSiblings,
   isNodeInUnclosedChatTurn,
+  markNodeMutated,
   relayoutChild,
   shouldGapBefore,
 } from "./parent-stamp.js";
 import {
+  isInlineFoldHovered,
   markBodyFold,
   markBodyFoldDeep,
   unmarkBodyFold,
@@ -45,7 +49,6 @@ import {
   wrapFoldBodyComponent,
 } from "./fold-body.js";
 import {
-  bumpChatLayoutVersion,
   clearViewOverride,
   getChatLayoutVersion,
   getState,
@@ -106,10 +109,13 @@ interface ToolExecutionProto {
     clear(): void;
     addChild(c: unknown): void;
     children?: unknown[];
+    childLines?: unknown;
     mouseLayout?: unknown;
   };
   selfRenderHeight?: number;
+  childLines?: unknown;
   mouseLayout?: unknown;
+  updateArgs?(args: unknown): void;
   callRendererComponent?: unknown;
   resultRendererComponent?: unknown;
   imageComponents: unknown[];
@@ -596,10 +602,7 @@ function createCodemodeTreeChild(
     render(width: number) {
       registerFoldHandler(id, onClick);
       const state = getState();
-      const hovered =
-        state.tuiMode === "fullscreen" &&
-        state.clickFoldReady &&
-        state.hoveredFoldId === id;
+      const hovered = isInlineFoldHovered(id);
       const themeSample = theme.fg("muted", "m");
       if (
         cachedLines &&
@@ -867,7 +870,7 @@ export async function installToolCollapsePatch(): Promise<() => void> {
   const showsBodyState = new WeakMap<object, boolean>();
   const wasRunningTool = new WeakMap<object, boolean>();
   const lastCodemodeAutoTree = new WeakMap<object, boolean>();
-  const lastAutoTreeCheckedVer = new WeakMap<object, number>();
+  const lastAutoTreeCheckedVer = new WeakMap<object, { globalVer: number; containerVer: number }>();
   // Resolved display level of the last paint. The auto-tree flag alone misses
   // paints whose level changed without it (a cleared click override, a single
   // finished call that now skips the calls view), leaving a stale full body.
@@ -880,6 +883,7 @@ export async function installToolCollapsePatch(): Promise<() => void> {
         kids: unknown[];
         kidOuts: Array<readonly string[]>;
         innerMouseLayout: unknown;
+        innerChildLines: unknown;
         selfRenderHeight: number | undefined;
         lines: string[];
       }
@@ -890,6 +894,7 @@ export async function installToolCollapsePatch(): Promise<() => void> {
         mainChild: unknown;
         mainOut: readonly string[];
         mouseLayout: unknown;
+        childLines: unknown;
         lines: string[];
       };
   const toolRenderCache = new WeakMap<object, ToolRenderCache>();
@@ -905,6 +910,9 @@ export async function installToolCollapsePatch(): Promise<() => void> {
   const originalSetExpanded = prototype.setExpanded as
     | ((this: ToolExecutionProto, expanded: boolean) => void)
     | undefined;
+  const originalUpdateArgs = prototype.updateArgs as
+    | ((this: ToolExecutionProto, args: unknown) => void)
+    | undefined;
 
   if (typeof originalSetExpanded === "function") {
     prototype.setExpanded = function (
@@ -916,12 +924,20 @@ export async function installToolCollapsePatch(): Promise<() => void> {
     };
   }
 
+  if (typeof originalUpdateArgs === "function") {
+    prototype.updateArgs = function (this: ToolExecutionProto, args: unknown) {
+      toolRenderCache.delete(this);
+      markNodeMutated(this);
+      return originalUpdateArgs.call(this, args);
+    };
+  }
+
   const patchedUpdateDisplay = function (this: ToolExecutionProto) {
     (this as unknown as Record<symbol, unknown>)[TOOL_PATCHED_GEN] = generation;
     toolRenderCache.delete(this);
     if (updating.has(this)) return;
     updating.add(this);
-    bumpChatLayoutVersion();
+    markNodeMutated(this);
     // Pi 1.5 defers streamed args until render(). Chrome/group branches skip
     // native updateDisplay, so they must acknowledge the batch themselves.
     this.argsPending = false;
@@ -951,7 +967,10 @@ export async function installToolCollapsePatch(): Promise<() => void> {
         });
         const prevAutoTree = lastCodemodeAutoTree.get(this);
         lastCodemodeAutoTree.set(this, summary.autoTree);
-        lastAutoTreeCheckedVer.set(this, getChatLayoutVersion());
+        lastAutoTreeCheckedVer.set(this, {
+          globalVer: getChatLayoutVersion(),
+          containerVer: getContainerVersion(getParent(this)),
+        });
         if (prevAutoTree === true && !summary.autoTree) {
           clearViewOverride(this);
         }
@@ -1143,13 +1162,20 @@ export async function installToolCollapsePatch(): Promise<() => void> {
         }
       } else if (isCodemodeTool(this.toolName)) {
         const running = isToolRunning(this);
-        const curVer = getChatLayoutVersion();
+        const curGlobalVer = getChatLayoutVersion();
+        const curContainerVer = getContainerVersion(getParent(this));
+        const prevChecked = lastAutoTreeCheckedVer.get(this);
         if (
           running ||
-          lastAutoTreeCheckedVer.get(this) !== curVer ||
+          !prevChecked ||
+          prevChecked.globalVer !== curGlobalVer ||
+          prevChecked.containerVer !== curContainerVer ||
           !lastCodemodeAutoTree.has(this)
         ) {
-          lastAutoTreeCheckedVer.set(this, curVer);
+          lastAutoTreeCheckedVer.set(this, {
+            globalVer: curGlobalVer,
+            containerVer: curContainerVer,
+          });
           const wantAutoTree = isCodemodeAutoTree(
             extractCodemodeCalls(this.result?.details),
             {
@@ -1206,6 +1232,9 @@ export async function installToolCollapsePatch(): Promise<() => void> {
               }
               if (matched && hit && hit.kind === "self") {
                 this.selfRenderContainer.mouseLayout = hit.innerMouseLayout;
+                if ("childLines" in this.selfRenderContainer) {
+                  this.selfRenderContainer.childLines = hit.innerChildLines;
+                }
                 this.selfRenderHeight = hit.selfRenderHeight;
                 return hit.lines;
               }
@@ -1216,6 +1245,7 @@ export async function installToolCollapsePatch(): Promise<() => void> {
                 kids: rcKids.slice(),
                 kidOuts,
                 innerMouseLayout: this.selfRenderContainer.mouseLayout,
+                innerChildLines: this.selfRenderContainer.childLines,
                 selfRenderHeight: this.selfRenderHeight,
                 lines,
               });
@@ -1239,6 +1269,9 @@ export async function installToolCollapsePatch(): Promise<() => void> {
                 hit.mainOut === mainOut
               ) {
                 this.mouseLayout = hit.mouseLayout;
+                if ("childLines" in this) {
+                  this.childLines = hit.childLines;
+                }
                 return hit.lines;
               }
               const lines = originalRender.call(this, width);
@@ -1249,6 +1282,7 @@ export async function installToolCollapsePatch(): Promise<() => void> {
                 mainChild,
                 mainOut,
                 mouseLayout: this.mouseLayout,
+                childLines: this.childLines,
                 lines,
               });
               return lines;
@@ -1268,6 +1302,9 @@ export async function installToolCollapsePatch(): Promise<() => void> {
     }
     if (typeof originalSetExpanded === "function") {
       prototype.setExpanded = originalSetExpanded;
+    }
+    if (typeof originalUpdateArgs === "function") {
+      prototype.updateArgs = originalUpdateArgs;
     }
   };
 }

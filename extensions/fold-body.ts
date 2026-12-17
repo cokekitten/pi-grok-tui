@@ -15,7 +15,7 @@
  * Markers also survive pi's per-line SEGMENT_RESET (`ESC[0m` + OSC 8 close)
  * which made text-registry lookup miss every click.
  */
-import { Text, visibleWidth } from "@earendil-works/pi-tui";
+import { sliceByColumn, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { getState } from "./state.ts";
 
 const FOLD_MARKER_RE =
@@ -28,26 +28,86 @@ export function foldMarker(id: string): string {
   return `\x1b]9999;pi-grok-tui/v1/fold/${id}\x07`;
 }
 
+const HOVER_BG_OPEN = `\x1b[48;2;${HOVER_BG.r};${HOVER_BG.g};${HOVER_BG.b}m`;
+const HOVER_BG_CLOSE = "\x1b[49m";
+const RESET_BG_RE = /\x1b\[(?:0|49)m/g;
+
 /** Extract the fold id painted into a rendered (or previousScreen) row. */
 export function parseFoldMarker(line: string): string | undefined {
+  if (!line.includes("\x1b]9999;pi-grok-tui/v1/fold/")) return undefined;
   const m = FOLD_MARKER_RE.exec(line);
   return m?.[1];
 }
 
+/**
+ * True when inline component render should paint hover bg for `id`.
+ * During TuiAltScreen.doRender(), hover is applied as a viewport-only post-pass
+ * so mouse motion and wheel scroll reuse Pi's cached transcript without
+ * re-rendering chatContainer.
+ */
+export function isInlineFoldHovered(id: string): boolean {
+  const state = getState();
+  return (
+    state.tuiMode === "fullscreen" &&
+    state.clickFoldReady &&
+    !state.viewportHoverActive &&
+    state.hoveredFoldId === id
+  );
+}
+
 function paintHoverBg(line: string, width?: number): string {
-  const open = `\x1b[48;2;${HOVER_BG.r};${HOVER_BG.g};${HOVER_BG.b}m`;
-  const close = "\x1b[49m";
   if (typeof width === "number" && width > 0) {
     const pad = Math.max(0, width - visibleWidth(line));
-    return open + line + " ".repeat(pad) + close;
+    return HOVER_BG_OPEN + line + " ".repeat(pad) + HOVER_BG_CLOSE;
   }
-  return open + line + close;
+  return HOVER_BG_OPEN + line + HOVER_BG_CLOSE;
+}
+
+/**
+ * Paint HOVER_BG on a single visible viewport row carrying `foldMarker(id)`
+ * while preserving leading indent, the OSC 9999 marker, and any trailing
+ * scrollbar cell.
+ */
+export function paintViewportHoverLine(
+  line: string,
+  markerIdx: number,
+  markerLen: number,
+  contentWidth: number,
+  totalWidth: number,
+  hasScrollbar: boolean,
+): string {
+  const afterMarkerIdx = markerIdx + markerLen;
+  const before = line.slice(0, afterMarkerIdx);
+  const rest = line.slice(afterMarkerIdx);
+  if (contentWidth <= 0) {
+    const body = rest.includes("\x1b[")
+      ? rest.replace(RESET_BG_RE, (m) => m + HOVER_BG_OPEN)
+      : rest;
+    return before + HOVER_BG_OPEN + body + HOVER_BG_CLOSE;
+  }
+  const leadWidth = visibleWidth(before);
+  const targetWidth = Math.max(0, contentWidth - leadWidth);
+  if (targetWidth === 0) return line;
+  const body = hasScrollbar
+    ? sliceByColumn(rest, 0, targetWidth, true)
+    : visibleWidth(rest) > targetWidth
+      ? sliceByColumn(rest, 0, targetWidth, true)
+      : rest;
+  const paintedBody = body.includes("\x1b[")
+    ? body.replace(RESET_BG_RE, (m) => m + HOVER_BG_OPEN)
+    : body;
+  const pad = " ".repeat(Math.max(0, targetWidth - visibleWidth(body)));
+  const suffix =
+    hasScrollbar && totalWidth > contentWidth
+      ? sliceByColumn(line, contentWidth, totalWidth - contentWidth, true)
+      : "";
+  return before + HOVER_BG_OPEN + paintedBody + pad + HOVER_BG_CLOSE + suffix;
 }
 
 /**
  * Prefix a final render row with the fold marker (gated; blank rows included
- * so hover paints one rectangle). When `hoveredFoldId` matches, wash the row
- * with HOVER_BG (Grok-style block hover).
+ * so hover paints one rectangle). When `hoveredFoldId` matches outside a
+ * viewport-hover frame, wash the row with HOVER_BG (Grok-style block hover).
  */
 export function withFoldMarker(line: string, id: string, width?: number): string {
   const state = getState();
@@ -55,7 +115,7 @@ export function withFoldMarker(line: string, id: string, width?: number): string
   const existing = parseFoldMarker(line);
   if (existing && existing !== id) return line;
   const body =
-    state.hoveredFoldId === id ? paintHoverBg(line, width) : line;
+    isInlineFoldHovered(id) ? paintHoverBg(line, width) : line;
   if (existing === id || parseFoldMarker(body) === id) return body;
   return foldMarker(id) + body;
 }
@@ -123,7 +183,7 @@ export function wrapFoldBodyComponent(
       const childLines = component.render(inner);
       const state = getState();
       const active = state.tuiMode === "fullscreen" && state.clickFoldReady;
-      const hovered = active && state.hoveredFoldId === id;
+      const hovered = isInlineFoldHovered(id);
       if (
         cachedOut &&
         cachedWidth === width &&
@@ -264,7 +324,7 @@ export function installFoldBodyTextPatch(): () => void {
     }
     const state = getState();
     const active = state.tuiMode === "fullscreen" && state.clickFoldReady;
-    const hovered = active && state.hoveredFoldId === id;
+    const hovered = isInlineFoldHovered(id);
     const hit = textRenderCache.get(this);
     if (
       hit &&

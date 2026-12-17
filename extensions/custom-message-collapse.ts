@@ -25,10 +25,10 @@ import {
   CUSTOM_CHROME_MARK,
   getNextSibling,
   getPreviousSibling,
+  markNodeMutated,
   relayoutChild,
   shouldGapBefore,
 } from "./parent-stamp.js";
-import { bumpChatLayoutVersion } from "./state.js";
 import {
   clickableChromeChild,
   effectiveToolMode,
@@ -64,7 +64,16 @@ interface RenderCache {
   lead: number;
   mainLines: readonly string[];
   mouseLayout: unknown;
+  childLines: unknown;
   out: string[];
+}
+
+const EMPTY_LINES: readonly string[] = Object.freeze([]);
+const ONE_BLANK_LINE: readonly string[] = Object.freeze([""]);
+function spacerLinesForLead(lead: number): readonly string[] {
+  if (lead <= 0) return EMPTY_LINES;
+  if (lead === 1) return ONE_BLANK_LINE;
+  return new Array<string>(lead).fill("");
 }
 
 interface CustomMessageProto {
@@ -75,6 +84,7 @@ interface CustomMessageProto {
   markdownTheme?: unknown;
   _expanded: boolean;
   children?: unknown[];
+  childLines?: unknown;
   mouseLayout?: unknown;
   addChild(c: unknown): void;
   removeChild(c: unknown): void;
@@ -96,6 +106,7 @@ interface CustomEntryProto {
   customComponent?: unknown;
   _expanded: boolean;
   children?: unknown[];
+  childLines?: unknown;
   mouseLayout?: unknown;
   addChild(c: unknown): void;
   removeChild?(c: unknown): void;
@@ -417,24 +428,38 @@ function renderManagedCustom(
     hit.mainLines === mainLines
   ) {
     self.mouseLayout = hit.mouseLayout;
+    if ("childLines" in self) {
+      self.childLines = hit.childLines;
+    }
     return hit.out;
   }
+  const safeLead = Math.max(0, lead);
   const mouseLayout = {
     width,
     children: [
-      { component: spacer, height: Math.max(0, lead) },
+      { component: spacer, height: safeLead },
       { component: main, height: mainLines.length },
     ],
   };
-  self.mouseLayout = mouseLayout;
-  if (lead <= 0) {
-    self[RENDER_CACHE_KEY] = { width, lead, mainLines, mouseLayout, out: mainLines };
-    return mainLines;
+  let out: string[];
+  if (safeLead === 0) {
+    out = mainLines;
+  } else {
+    out = [];
+    for (let i = 0; i < safeLead; i++) out.push("");
+    for (const line of mainLines) out.push(line);
   }
-  const out: string[] = [];
-  for (let i = 0; i < lead; i++) out.push("");
-  for (const line of mainLines) out.push(line);
-  self[RENDER_CACHE_KEY] = { width, lead, mainLines, mouseLayout, out };
+  const childLines = {
+    width,
+    children: [spacer, main],
+    parts: [spacerLinesForLead(safeLead), mainLines],
+    lines: out,
+  };
+  self.mouseLayout = mouseLayout;
+  if ("childLines" in self) {
+    self.childLines = childLines;
+  }
+  self[RENDER_CACHE_KEY] = { width, lead, mainLines, mouseLayout, childLines, out };
   return out;
 }
 
@@ -513,7 +538,7 @@ export async function installCustomMessageCollapsePatch(): Promise<() => void> {
   msgProto.rebuild = function (this: CustomMessageProto) {
     this[PATCHED_GEN] = generation;
     this[RENDER_CACHE_KEY] = undefined;
-    bumpChatLayoutVersion();
+    markNodeMutated(this);
     const prevExpanded = this._expanded;
     try {
       const mode = effectiveToolMode(this, "custom");
@@ -601,7 +626,7 @@ export async function installCustomMessageCollapsePatch(): Promise<() => void> {
     entryProto.rebuild = function (this: CustomEntryProto) {
       this[PATCHED_GEN] = generation;
       this[RENDER_CACHE_KEY] = undefined;
-      bumpChatLayoutVersion();
+      markNodeMutated(this);
       const prevExpanded = this._expanded;
       try {
         const mode = effectiveToolMode(this, "custom");

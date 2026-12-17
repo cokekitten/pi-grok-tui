@@ -77,20 +77,51 @@ function normalizeStatus(status: unknown): CodemodeCallStatus {
   return "ok";
 }
 
+type CachedCodemodeCalls = {
+  raw: unknown[];
+  len: number;
+  lastItem: unknown;
+  lastStatus: unknown;
+  out: CodemodeNestedCallLike[];
+};
+const codemodeCallsCache = new WeakMap<object, CachedCodemodeCalls>();
+const EMPTY_CODEMODE_CALLS: CodemodeNestedCallLike[] = [];
+
 export function extractCodemodeCalls(details: unknown): CodemodeNestedCallLike[] {
-  if (!details || typeof details !== "object") return [];
+  if (!details || typeof details !== "object") return EMPTY_CODEMODE_CALLS;
   const raw = (details as { calls?: unknown }).calls;
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) return EMPTY_CODEMODE_CALLS;
+  const len = raw.length;
+  if (len === 0) return EMPTY_CODEMODE_CALLS;
+  const lastItem = raw[len - 1];
+  const lastStatus =
+    lastItem && typeof lastItem === "object"
+      ? (lastItem as Record<string, unknown>).status
+      : undefined;
+  const hit = codemodeCallsCache.get(details);
+  if (
+    hit &&
+    hit.raw === raw &&
+    hit.len === len &&
+    hit.lastItem === lastItem &&
+    hit.lastStatus === lastStatus
+  ) {
+    return hit.out;
+  }
+
   const out: CodemodeNestedCallLike[] = [];
+  let hasRunning = false;
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     if (typeof rec.name !== "string" || rec.name.length === 0) continue;
+    const status = normalizeStatus(rec.status);
+    if (status === "running") hasRunning = true;
     out.push({
       id: typeof rec.id === "string" ? rec.id : undefined,
       name: rec.name,
       args: typeof rec.args === "string" ? rec.args : "",
-      status: normalizeStatus(rec.status),
+      status,
       durationMs:
         typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs)
           ? rec.durationMs
@@ -101,6 +132,9 @@ export function extractCodemodeCalls(details: unknown): CodemodeNestedCallLike[]
           ? rec.cost
           : undefined,
     });
+  }
+  if (!hasRunning) {
+    codemodeCallsCache.set(details, { raw, len, lastItem, lastStatus, out });
   }
   return out;
 }

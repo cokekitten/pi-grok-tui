@@ -20,6 +20,7 @@ import {
   registerFoldHandler,
   renderClickableChrome,
 } from "./click-fold.ts";
+import { isInlineFoldHovered } from "./fold-body.ts";
 import { isNodeInUnclosedChatTurn } from "./parent-stamp.ts";
 import {
   getState,
@@ -315,10 +316,7 @@ export function clickableChromeChild(
       // Keep click dispatch alive across session-level resetFoldHandlers().
       registerFoldHandler(id, onClick);
       const state = getState();
-      const hovered =
-        state.tuiMode === "fullscreen" &&
-        state.clickFoldReady &&
-        state.hoveredFoldId === id;
+      const hovered = isInlineFoldHovered(id);
       const themeSample = theme.fg("muted", "m");
       if (
         cachedLines &&
