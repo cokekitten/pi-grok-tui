@@ -774,7 +774,7 @@ describe("parent-stamp O(1) sibling index & chatContainer work-rollup frame cach
           screenX: 2,
           screenY: 0,
           width: 100,
-          height: firstCustom.childLines.lines.length,
+          height: firstCustom.childLines.height ?? firstCustom.childLines.lines.length,
         });
         assert.equal(customRenders, 0, "CustomMessageComponent.handleMouse must reuse childLines");
       } finally {

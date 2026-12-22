@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.13] - 2026-12-23
+
+### Fixed
+
+- Fix `TypeError: Cannot read properties of undefined (reading '0')` crash on mouse events in Pi 1.11.0+ caused by writing Pi 1.6–1.10 plain `{ width, children, parts, lines }` objects into `Container.childLines`, which Pi 1.11 refactored into a `ChildLines` class holding `{ width, children, entries, height, joined }` plus `joinLines()` / `anchorAt()` / `rowOf()`:
+  - Add `extensions/child-lines.ts` to probe the host `Container.childLines` format once and construct version-matched `childLines` across Pi < 1.6 (`mouseLayout`), Pi 1.6–1.10 (`parts`), and Pi 1.11+ (`ChildLines` instances via `O(1)` `Object.create(proto)` with constructor fallback and safe `undefined` fallback for unknown future shapes).
+  - Update `extensions/custom-message-collapse.ts`, `extensions/thinking-patch.ts`, and `extensions/work-rollup.ts` so native `Container.handleMouse`, `renderChildLines` reuse across `/reload`, and Pi 1.11 `ScrollView` resize anchoring all work without re-rendering or breaking `O(1)` clean-frame / `O(dirty)` tail-streaming / `O(log S)` mouse-routing fast paths.
+
 ## [0.3.12] - 2026-12-17
 
 ### Fixed

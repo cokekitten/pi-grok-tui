@@ -9,6 +9,11 @@
  */
 import { Container, Spacer } from "@earendil-works/pi-tui";
 import {
+  buildChildLinesFromEntries,
+  getChildLinesFormat,
+  type ChildLinesEntry,
+} from "./child-lines.js";
+import {
   RESPONSE_LEFT_PAD,
   type ChromeKind,
   type ChromeTheme,
@@ -1480,16 +1485,11 @@ export async function installWorkRollupPatch(): Promise<() => void> {
   );
   const theme = rawTheme as ChromeTheme;
 
-  // Pi 1.6 resolves mouse targets from childLines. Older hosts use mouseLayout.
-  interface ChatChildLines {
-    width: number;
-    children: unknown[];
-    parts: Array<readonly string[]>;
-    lines: string[];
-  }
-
+  // Pi 1.6–1.10 resolves mouse targets from plain childLines ({ parts, lines }),
+  // Pi 1.11+ uses ChildLines instances ({ entries, height, joined }), and older
+  // hosts use mouseLayout. Keep internal cache fields decoupled from host shape.
   const proto = Container.prototype as unknown as {
-    childLines?: ChatChildLines;
+    childLines?: unknown;
     children?: unknown[];
     mouseLayout?: {
       width: number;
@@ -1532,11 +1532,16 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     childrenLen: number;
     firstChild: unknown;
     lastChild: unknown;
+    width: number;
     slotKeys: unknown[];
     slotLineOffsets: number[];
+    children: unknown[];
+    parts: Array<readonly string[]>;
+    entries: ChildLinesEntry[] | undefined;
+    lines: string[];
     childToSlot: Map<unknown, number>;
     dynamicSlots: number[];
-    childLines: ChatChildLines;
+    childLines: unknown;
     mouseLayout: {
       width: number;
       children: Array<{ component: unknown; height: number }>;
@@ -1758,14 +1763,14 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     meta: FrameMetaSnapshot,
   ): string[] => {
     const slotCount = prev.slotKeys.length;
-    const prevParts = prev.childLines.parts;
+    const prevParts = prev.parts;
     let changedSlots: number[] | undefined;
     let heightsMatch = true;
     let nextParts: Array<readonly string[]> | undefined;
 
     for (let i = 0; i < slotIndices.length; i++) {
       const s = slotIndices[i]!;
-      const child = prev.childLines.children[s];
+      const child = prev.children[s];
       if (!child || child === NOOP_MOUSE_COMPONENT) continue;
       const curOut = renderChildFast(child as RenderableChild, width);
       const prevOut = prevParts[s]!;
@@ -1785,22 +1790,31 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     if (!changedSlots) {
       container.mouseLayout = prev.mouseLayout;
       if ("childLines" in container) container.childLines = prev.childLines;
-      return prev.childLines.lines;
+      return prev.lines;
     }
 
     if (heightsMatch) {
-      const nextLines = prev.childLines.lines.slice();
+      const nextLines = prev.lines.slice();
+      const nextEntries = prev.entries ? prev.entries.slice() : undefined;
       for (let c = 0; c < changedSlots.length; c++) {
         const s = changedSlots[c]!;
         const offset = prev.slotLineOffsets[s]!;
         const curOut = nextParts![s]!;
+        if (nextEntries) nextEntries[s] = { kind: "lines", lines: curOut };
         for (let j = 0; j < curOut.length; j++) {
           nextLines[offset + j] = curOut[j]!;
         }
       }
-      prev.childLines = { ...prev.childLines, parts: nextParts!, lines: nextLines };
+      const nextChildLines =
+        "childLines" in container
+          ? buildChildLinesFromEntries(width, prev.children, nextParts!, nextEntries, nextLines)
+          : undefined;
+      prev.parts = nextParts!;
+      prev.entries = nextEntries;
+      prev.lines = nextLines;
+      prev.childLines = nextChildLines;
       container.mouseLayout = prev.mouseLayout;
-      if ("childLines" in container) container.childLines = prev.childLines;
+      if ("childLines" in container) container.childLines = nextChildLines;
       return nextLines;
     }
 
@@ -1809,7 +1823,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
       const lastSlot = slotCount - 1;
       const lastOffset = prev.slotLineOffsets[lastSlot]!;
       const tailOut = nextParts![lastSlot]!;
-      const nextLines = prev.childLines.lines.slice(0, lastOffset);
+      const nextLines = prev.lines.slice(0, lastOffset);
       for (let j = 0; j < tailOut.length; j++) {
         nextLines.push(tailOut[j]!);
       }
@@ -1819,10 +1833,19 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         height: tailOut.length,
       };
       const mouseLayout = { width, children: nextMouseChildren };
+      const nextEntries = prev.entries ? prev.entries.slice() : undefined;
+      if (nextEntries) nextEntries[lastSlot] = { kind: "lines", lines: tailOut };
+      const nextChildLines =
+        "childLines" in container
+          ? buildChildLinesFromEntries(width, prev.children, nextParts!, nextEntries, nextLines)
+          : undefined;
       prev.mouseLayout = mouseLayout;
-      prev.childLines = { ...prev.childLines, parts: nextParts!, lines: nextLines };
+      prev.parts = nextParts!;
+      prev.entries = nextEntries;
+      prev.lines = nextLines;
+      prev.childLines = nextChildLines;
       container.mouseLayout = mouseLayout;
-      if ("childLines" in container) container.childLines = prev.childLines;
+      if ("childLines" in container) container.childLines = nextChildLines;
       return nextLines;
     }
 
@@ -1836,18 +1859,32 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         lines.push(out[j]!);
       }
     }
+    const nextEntries = prev.entries ? prev.entries.slice() : undefined;
+    if (nextEntries) {
+      for (let c = 0; c < changedSlots.length; c++) {
+        const s = changedSlots[c]!;
+        nextEntries[s] = { kind: "lines", lines: nextParts![s]! };
+      }
+    }
     const mouseLayout = {
       width,
-      children: prev.childLines.children.map((component, idx) => ({
+      children: prev.children.map((component, idx) => ({
         component,
         height: nextParts![idx]!.length,
       })),
     };
+    const nextChildLines =
+      "childLines" in container
+        ? buildChildLinesFromEntries(width, prev.children, nextParts!, nextEntries, lines)
+        : undefined;
     prev.slotLineOffsets = slotLineOffsets;
     prev.mouseLayout = mouseLayout;
-    prev.childLines = { ...prev.childLines, parts: nextParts!, lines };
+    prev.parts = nextParts!;
+    prev.entries = nextEntries;
+    prev.lines = lines;
+    prev.childLines = nextChildLines;
     container.mouseLayout = mouseLayout;
-    if ("childLines" in container) container.childLines = prev.childLines;
+    if ("childLines" in container) container.childLines = nextChildLines;
     return lines;
   };
 
@@ -1864,7 +1901,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     const slotCount = slotOutputs.length;
     if (
       prev &&
-      prev.childLines.width === width &&
+      prev.width === width &&
       prev.modeKey === modeKey &&
       prev.slotKeys.length === slotCount
     ) {
@@ -1876,7 +1913,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
           break;
         }
         const curOut = slotOutputs[s]!;
-        const prevOut = prev.childLines.parts[s]!;
+        const prevOut = prev.parts[s]!;
         if (curOut !== prevOut) {
           if (curOut.length !== prevOut.length) {
             keysAndHeightsMatch = false;
@@ -1891,30 +1928,45 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         if (changedSlots.length === 0) {
           container.mouseLayout = prev.mouseLayout;
           if ("childLines" in container) container.childLines = prev.childLines;
-          return prev.childLines.lines;
+          return prev.lines;
         }
         // Row offsets are unchanged (e.g. moving a hover highlight).
-        const nextLines = prev.childLines.lines.slice();
+        const nextLines = prev.lines.slice();
+        const nextEntries = prev.entries ? prev.entries.slice() : undefined;
         for (let c = 0; c < changedSlots.length; c++) {
           const s = changedSlots[c]!;
           const offset = prev.slotLineOffsets[s]!;
           const curOut = slotOutputs[s]!;
+          if (nextEntries) nextEntries[s] = { kind: "lines", lines: curOut };
           for (let j = 0; j < curOut.length; j++) {
             nextLines[offset + j] = curOut[j]!;
           }
         }
-        prev.childLines = { ...prev.childLines, parts: slotOutputs, lines: nextLines };
+        const nextChildLines =
+          "childLines" in container
+            ? buildChildLinesFromEntries(width, prev.children, slotOutputs, nextEntries, nextLines)
+            : undefined;
+        prev.parts = slotOutputs;
+        prev.entries = nextEntries;
+        prev.lines = nextLines;
+        prev.childLines = nextChildLines;
         container.mouseLayout = prev.mouseLayout;
-        if ("childLines" in container) container.childLines = prev.childLines;
+        if ("childLines" in container) container.childLines = nextChildLines;
         return nextLines;
       }
     }
 
     const slotLineOffsets = new Array<number>(slotCount);
     const lines: string[] = [];
+    const hasChildLines = "childLines" in container;
+    const entries: ChildLinesEntry[] | undefined =
+      hasChildLines && getChildLinesFormat() === "entries"
+        ? new Array<ChildLinesEntry>(slotCount)
+        : undefined;
     for (let s = 0; s < slotCount; s++) {
       slotLineOffsets[s] = lines.length;
       const out = slotOutputs[s]!;
+      if (entries) entries[s] = { kind: "lines", lines: out };
       for (let j = 0; j < out.length; j++) {
         lines.push(out[j]!);
       }
@@ -1935,14 +1987,21 @@ export async function installWorkRollupPatch(): Promise<() => void> {
       width,
       children: children.map((component, i) => ({ component, height: slotOutputs[i]!.length })),
     };
-    const childLines = { width, children, parts: slotOutputs, lines };
+    const childLines = hasChildLines
+      ? buildChildLinesFromEntries(width, children, slotOutputs, entries, lines)
+      : undefined;
     container.mouseLayout = mouseLayout;
-    if ("childLines" in container) container.childLines = childLines;
+    if (hasChildLines) container.childLines = childLines;
     chatFrameCache.set(container, {
       modeKey,
       ...meta,
+      width,
       slotKeys,
       slotLineOffsets,
+      children,
+      parts: slotOutputs,
+      entries,
+      lines,
       childToSlot,
       dynamicSlots,
       childLines,
@@ -2010,7 +2069,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
     // Re-renders ONLY dynamic/mutated slots instead of looping over thousands of frozen turns.
     if (
       prev &&
-      prev.childLines.width === width &&
+      prev.width === width &&
       prev.modeKey === modeKey &&
       prev.toolViewMode === state.toolViewMode &&
       prev.globalExpanded === state.globalExpanded &&
@@ -2033,7 +2092,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         if (prev.dynamicSlots.length === 0) {
           this.mouseLayout = prev.mouseLayout;
           if ("childLines" in this) this.childLines = prev.childLines;
-          return prev.childLines.lines;
+          return prev.lines;
         }
         if (modeKey === 1) (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = scan;
         try {
@@ -2058,7 +2117,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         // Prune dynamicSlots that have finished streaming/running (already queued in slotSet for final paint).
         for (let d = prev.dynamicSlots.length - 1; d >= 0; d--) {
           const s = prev.dynamicSlots[d]!;
-          const comp = prev.childLines.children[s];
+          const comp = prev.children[s];
           if (isStaticChatChild(comp)) {
             prev.dynamicSlots.splice(d, 1);
           }
@@ -2068,7 +2127,7 @@ export async function installWorkRollupPatch(): Promise<() => void> {
           updateFrameMeta(prev, meta);
           this.mouseLayout = prev.mouseLayout;
           if ("childLines" in this) this.childLines = prev.childLines;
-          return prev.childLines.lines;
+          return prev.lines;
         }
         if (modeKey === 1) (this as unknown as Record<symbol, unknown>)[ROLLUP_PASS_KEY] = scan;
         try {
@@ -2205,13 +2264,14 @@ export async function installWorkRollupPatch(): Promise<() => void> {
         typeof event.y === "number" &&
         typeof event.width === "number" &&
         typeof event.height === "number" &&
-        cached.childLines.width === event.width &&
-        this.childLines === cached.childLines
+        cached.width === event.width &&
+        this.mouseLayout === cached.mouseLayout &&
+        (!("childLines" in this) || this.childLines === cached.childLines)
       ) {
         if (
           event.y < 0 ||
           event.y >= event.height ||
-          event.y >= cached.childLines.lines.length
+          event.y >= cached.lines.length
         ) {
           return undefined;
         }
@@ -2226,9 +2286,9 @@ export async function installWorkRollupPatch(): Promise<() => void> {
           else hi = mid - 1;
         }
         const childY = offsets[lo]!;
-        const childHeight = cached.childLines.parts[lo]!.length;
+        const childHeight = cached.parts[lo]!.length;
         if (event.y >= childY && event.y < childY + childHeight) {
-          const child = cached.childLines.children[lo];
+          const child = cached.children[lo];
           if (!child || child === NOOP_MOUSE_COMPONENT) return undefined;
           const result = dispatchMouseEventLocal(child, {
             ...event,

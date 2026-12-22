@@ -2,6 +2,7 @@
  * Monkey-patch AssistantMessageComponent to use ThinkingScrollComponent.
  */
 import { Spacer, Text } from "@earendil-works/pi-tui";
+import { buildChildLines } from "./child-lines.js";
 import {
   importInternal,
   PI_CODING_AGENT,
@@ -362,19 +363,24 @@ export async function installThinkingPatch(): Promise<() => void> {
         if (kids.length === 0) {
           this.contentContainer.mouseLayout = { width, children: [] };
           if ("childLines" in this.contentContainer) {
-            this.contentContainer.childLines = { width, children: [], parts: [], lines: EMPTY_LINES };
+            this.contentContainer.childLines = buildChildLines(
+              width,
+              [],
+              [],
+              EMPTY_LINES as string[],
+            );
           }
           this.mouseLayout = {
             width,
             children: [{ component: this.contentContainer, height: 0 }],
           };
           if ("childLines" in this) {
-            this.childLines = {
+            this.childLines = buildChildLines(
               width,
-              children: [this.contentContainer],
-              parts: [EMPTY_LINES],
-              lines: EMPTY_LINES,
-            };
+              [this.contentContainer],
+              [EMPTY_LINES],
+              EMPTY_LINES as string[],
+            );
           }
           return EMPTY_LINES as string[];
         }

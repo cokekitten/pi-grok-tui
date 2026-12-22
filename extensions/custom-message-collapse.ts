@@ -5,6 +5,7 @@
  * mode, and strip native purple/status color blocks when expanded.
  */
 import { Spacer, Text } from "@earendil-works/pi-tui";
+import { buildChildLines } from "./child-lines.js";
 import {
   bodyFg,
   RESPONSE_LEFT_PAD,
@@ -449,12 +450,15 @@ function renderManagedCustom(
     for (let i = 0; i < safeLead; i++) out.push("");
     for (const line of mainLines) out.push(line);
   }
-  const childLines = {
-    width,
-    children: [spacer, main],
-    parts: [spacerLinesForLead(safeLead), mainLines],
-    lines: out,
-  };
+  const childLines =
+    "childLines" in self
+      ? buildChildLines(
+          width,
+          [spacer, main],
+          [spacerLinesForLead(safeLead), mainLines],
+          out,
+        )
+      : undefined;
   self.mouseLayout = mouseLayout;
   if ("childLines" in self) {
     self.childLines = childLines;
